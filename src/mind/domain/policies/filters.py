@@ -75,7 +75,7 @@ class ResonanceFilter:
         if thought.id in self._mem_vecs:
             return self._mem_vecs[thought.id]
         if self.repo is not None:
-            vec = self.repo.get_embedding(thought.id)
+            vec = self.repo.get_embedding(thought.id, model=self.similarity.model_name)
             if vec:
                 self._mem_vecs[thought.id] = vec
                 return vec

@@ -242,16 +242,121 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(r1["expired_leases"], 1)
         self.assertEqual(self.store.get(tid).status, ThoughtStatus.PENDING)
 
-        # Second attempt fails via result file -> DROPPED
+        # Second attempt fails via attempt-scoped result file -> DROPPED
         self.clock.advance(20 * 60_000)
         d2 = self.dispatch.maybe_dispatch(now_ms=self.clock.now_ms())
         self.assertTrue(d2["fire"])
         self.results_dir.mkdir(parents=True, exist_ok=True)
-        (self.results_dir / f"{tid}.json").write_text(
+        (self.results_dir / f"{tid}-a2.json").write_text(
             json.dumps({"outcome": "failed", "summary": "err"}), encoding="utf-8"
         )
         self.dispatch.reap_results(now_ms=self.clock.now_ms())
         self.assertEqual(self.store.get(tid).status, ThoughtStatus.DROPPED)
+
+    def test_attempt1_result_does_not_drop_attempt2_and_malformed_results_ignored(self) -> None:
+        self.inbox_dir.mkdir(parents=True, exist_ok=True)
+        (self.inbox_dir / "r1.json").write_text(
+            json.dumps({"thoughts": [{"level": "L1", "content": "跑一次脚本", "source": "test"}]}),
+            encoding="utf-8",
+        )
+        self.ideation.ingest_inbox(now_ms=self.clock.now_ms())
+        d1 = self.dispatch.maybe_dispatch(now_ms=self.clock.now_ms())
+        tid = d1["thought_id"]
+
+        # Attempt 1 fails -> back to PENDING
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        (self.results_dir / f"{tid}-a1.json").write_text(
+            json.dumps({"outcome": "failed", "summary": "err1"}), encoding="utf-8"
+        )
+        self.dispatch.reap_results(now_ms=self.clock.now_ms())
+        self.assertEqual(self.store.get(tid).status, ThoughtStatus.PENDING)
+
+        # Attempt 2 starts; reaping before a2 exists must NOT consume a1 again
+        self.clock.advance(50 * 60_000)
+        d2 = self.dispatch.maybe_dispatch(now_ms=self.clock.now_ms())
+        self.assertTrue(d2["fire"])
+        self.dispatch.reap_results(now_ms=self.clock.now_ms())
+        self.assertEqual(self.store.get(tid).status, ThoughtStatus.EXECUTING)
+
+        # Invalid UTF-8 or non-list artifacts in a2 must be ignored gracefully
+        (self.results_dir / f"{tid}-a2.json").write_bytes(b"\xff\xfe\xfd")
+        self.dispatch.reap_results(now_ms=self.clock.now_ms())
+        self.assertEqual(self.store.get(tid).status, ThoughtStatus.EXECUTING)
+
+        (self.results_dir / f"{tid}-a2.json").write_text(
+            json.dumps({"outcome": "done", "artifacts": "not-a-list"}), encoding="utf-8"
+        )
+        self.dispatch.reap_results(now_ms=self.clock.now_ms())
+        self.assertEqual(self.store.get(tid).status, ThoughtStatus.EXECUTING)
+
+        (self.results_dir / f"{tid}-a2.json").write_text(
+            json.dumps({"outcome": "done", "artifacts": ["ok.md"]}), encoding="utf-8"
+        )
+        self.dispatch.reap_results(now_ms=self.clock.now_ms())
+        self.assertEqual(self.store.get(tid).status, ThoughtStatus.DONE)
+
+    def test_l0_lease_expiry_never_retries_and_inbox_quarantine_and_per_file_events(self) -> None:
+        from mind.domain.events import ThoughtIngested
+
+        ingested_events: list[ThoughtIngested] = []
+        self.events.subscribe(ThoughtIngested, ingested_events.append)
+
+        self.inbox_dir.mkdir(parents=True, exist_ok=True)
+        # Malformed shapes must be quarantined without blocking later valid files
+        (self.inbox_dir / "01_bad_list.json").write_text(
+            json.dumps({"thoughts": 1}), encoding="utf-8"
+        )
+        (self.inbox_dir / "02_bad_pids.json").write_text(
+            json.dumps({"thoughts": [{"level": "L1", "content": "x", "percept_ids": 1}]}),
+            encoding="utf-8",
+        )
+        (self.inbox_dir / "03_dup_in_same_file.json").write_text(
+            json.dumps({
+                "thoughts": [
+                    {"level": "L0", "content": "只发一次的消息", "source": "对话"},
+                    {"level": "L0", "content": "只发一次的消息", "source": "对话"},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        (self.inbox_dir / "04_second.json").write_text(
+            json.dumps({"thoughts": [{"level": "L1", "content": "独立小事", "source": "判断"}]}),
+            encoding="utf-8",
+        )
+
+        res = self.ideation.ingest_inbox(now_ms=self.clock.now_ms())
+        self.assertEqual(res["files_failed"], 2)
+        self.assertEqual(res["files"], 2)
+        self.assertEqual(res["accepted"], 2)
+        self.assertEqual(res["duplicate"], 1)
+        self.assertEqual(len(ingested_events), 2)
+        self.assertEqual((ingested_events[0].accepted, ingested_events[0].duplicate), (1, 1))
+        self.assertEqual((ingested_events[1].accepted, ingested_events[1].duplicate), (1, 0))
+
+        # Dispatch L0 and let lease expire -> must drop, never retry
+        d = self.dispatch.maybe_dispatch(now_ms=self.clock.now_ms())
+        self.assertEqual(d["level"], "L0")
+        l0_id = d["thought_id"]
+        self.assertEqual(self.store.get(l0_id).seen_count, 2)
+        self.clock.advance(35 * 60_000)
+        self.dispatch.reap_results(now_ms=self.clock.now_ms())
+        self.assertEqual(self.store.get(l0_id).status, ThoughtStatus.DROPPED)
+
+    def test_tick_isolates_scheduled_failure(self) -> None:
+        from unittest import mock
+
+        self.clock = FakeClock(ts(21, 36, day=12))
+        self.coord.clock = self.clock
+        self.report.clock = self.clock
+        with mock.patch.object(
+            self.report, "dispatch_report", side_effect=OSError("unreadable prompt")
+        ):
+            res = self.coord.tick(now_ms=self.clock.now_ms())
+        self.assertTrue(res["ok"])
+        self.assertIn("ledger", res["schedules"])
+        self.assertFalse(res["schedules"]["report"]["ok"])
+        self.assertIn("unreadable prompt", res["schedules"]["report"]["error"])
+        self.assertIn("reap", res)
 
     def test_paused_blocks_ask_and_report_and_daily_schedules_run_once(self) -> None:
         # Advance to 21:36 on day 12 -> ledger + report should run once

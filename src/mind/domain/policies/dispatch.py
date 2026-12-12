@@ -80,7 +80,8 @@ class DispatchPolicy:
                 continue
             if t.level == Level.L3:
                 continue
-            if t.attempts >= self.cfg.max_attempts:
+            max_att = 1 if t.level == Level.L0 else self.cfg.max_attempts
+            if t.attempts >= max_att:
                 continue
             if t.expires_at > 0 and now_ms > t.expires_at:
                 continue

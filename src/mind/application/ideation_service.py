@@ -47,7 +47,13 @@ def _parse_inbox_payload(raw: str) -> list[RawThought]:
     if isinstance(data, list):
         rows = data
     elif isinstance(data, dict):
-        rows = data.get("thoughts") or []
+        raw_thoughts = data.get("thoughts")
+        if raw_thoughts is None:
+            rows = []
+        elif isinstance(raw_thoughts, list):
+            rows = raw_thoughts
+        else:
+            raise ValueError("thoughts field must be a list")
     else:
         raise ValueError("inbox JSON must be object or list")
 
@@ -62,7 +68,11 @@ def _parse_inbox_payload(raw: str) -> list[RawThought]:
         if not content:
             continue
         source = str(row.get("source") or "").strip()
-        pids_raw = row.get("percept_ids") or []
+        pids_raw = row.get("percept_ids")
+        if pids_raw is None:
+            pids_raw = []
+        elif not isinstance(pids_raw, list):
+            raise ValueError("percept_ids must be a list")
         pids = tuple(str(p).strip() for p in pids_raw if str(p).strip())
         items.append(
             RawThought(
@@ -257,26 +267,44 @@ class IdeationService:
         files_failed = 0
         any_changed = False
 
+        processed_marker = self.states.get_json("processed_inbox", {})
+        processed_files: list[str] = list(processed_marker.get("files") or [])
+        processed_set = set(processed_files)
+
         for fpath in files:
+            if fpath.name in processed_set:
+                try:
+                    shutil.move(str(fpath), str(processed_dir / fpath.name))
+                except OSError:
+                    pass
+                continue
             run_id = fpath.stem
             try:
                 raw_items = _parse_inbox_payload(fpath.read_text(encoding="utf-8"))
-            except (OSError, ValueError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
                 shutil.move(str(fpath), str(failed_dir / fpath.name))
                 files_failed += 1
                 continue
 
             to_save: list[Thought] = []
+            staged_by_id: dict[str, Thought] = {}
+            file_accepted = 0
+            file_dup = 0
+            file_dropped = 0
+            file_awaiting = 0
             for raw in raw_items:
                 total_count += 1
                 tid = make_thought_id(today, raw.content)
-                existing = self.thoughts.get(tid)
+                existing = staged_by_id.get(tid) or self.thoughts.get(tid)
                 if existing is not None:
                     existing.seen_count += 1
                     existing.last_seen_at = now
                     existing.updated_at = now
-                    to_save.append(existing)
+                    if tid not in staged_by_id:
+                        to_save.append(existing)
+                        staged_by_id[tid] = existing
                     dup_count += 1
+                    file_dup += 1
                     any_changed = True
                     self.events.publish(
                         ThoughtResonated(
@@ -303,10 +331,12 @@ class IdeationService:
                 )
                 decision, canonical = self.filter_pipeline.apply(thought, candidates, now)
                 to_save.append(thought)
+                staged_by_id[tid] = thought
                 any_changed = True
 
                 if canonical is not None:
-                    to_save.append(canonical)
+                    if canonical not in to_save:
+                        to_save.append(canonical)
                     self.events.publish(
                         ThoughtResonated(
                             ts=now,
@@ -327,27 +357,38 @@ class IdeationService:
                     )
                     if thought.status == ThoughtStatus.DUPLICATE:
                         dup_count += 1
+                        file_dup += 1
                     elif thought.status == ThoughtStatus.DROPPED:
                         dropped_count += 1
+                        file_dropped += 1
                     elif thought.status == ThoughtStatus.AWAITING:
                         awaiting_count += 1
+                        file_awaiting += 1
                 else:
                     accepted_count += 1
+                    file_accepted += 1
                     candidates.append(thought)
 
             if to_save:
                 self.thoughts.save_many(to_save)
-            shutil.move(str(fpath), str(processed_dir / fpath.name))
+            processed_files.append(fpath.name)
+            processed_files = processed_files[-200:]
+            processed_set = set(processed_files)
+            self.states.set_json("processed_inbox", {"files": processed_files})
+            try:
+                shutil.move(str(fpath), str(processed_dir / fpath.name))
+            except OSError:
+                pass
             files_ok += 1
             self.events.publish(
                 ThoughtIngested(
                     ts=now,
                     run_id=run_id,
                     total=len(raw_items),
-                    accepted=accepted_count,
-                    duplicate=dup_count,
-                    dropped=dropped_count,
-                    awaiting=awaiting_count,
+                    accepted=file_accepted,
+                    duplicate=file_dup,
+                    dropped=file_dropped,
+                    awaiting=file_awaiting,
                 )
             )
 

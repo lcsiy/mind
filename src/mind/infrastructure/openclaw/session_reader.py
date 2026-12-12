@@ -49,8 +49,10 @@ def _decompress_zstd(blob: bytes) -> str:
     try:
         import zstandard  # type: ignore[import-not-found]
         return zstandard.ZstdDecompressor().decompress(blob).decode("utf-8", errors="replace")
-    except ImportError:
-        return ""
+    except ImportError as exc:
+        raise RuntimeError(
+            "Cannot decode compressed session events: neither Python 3.14 compression.zstd nor zstandard is installed"
+        ) from exc
 
 
 def _decode_event(event_json: str | None, event_zstd: bytes | None) -> dict | None:

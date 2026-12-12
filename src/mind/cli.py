@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 
+from mind.application.tick_coordinator import file_lock
 from mind.bootstrap import build_container
 from mind.domain.models import ThoughtStatus
 from mind.domain.policies.time_window import day_key
@@ -90,7 +91,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "tick":
             out = c.coordinator.tick(now_ms=now)
         elif args.cmd == "pulse":
-            out = c.ideation.maybe_pulse(now_ms=now, force=args.force, dry_run=args.dry_run)
+            with file_lock(c.config.lock_path):
+                out = c.ideation.maybe_pulse(now_ms=now, force=args.force, dry_run=args.dry_run)
         elif args.cmd == "perceive":
             bundle = c.perception.perceive(
                 force_sense=args.sense,
@@ -106,25 +108,32 @@ def main(argv: list[str] | None = None) -> int:
                 "errors": bundle.errors,
             }
         elif args.cmd == "dispatch":
-            out = c.dispatch.maybe_dispatch(now_ms=now, dry_run=args.dry_run)
+            with file_lock(c.config.lock_path):
+                out = c.dispatch.maybe_dispatch(now_ms=now, dry_run=args.dry_run)
         elif args.cmd == "ask":
-            out = c.approval.maybe_ask(now_ms=now, dry_run=args.dry_run)
+            with file_lock(c.config.lock_path):
+                out = c.approval.maybe_ask(now_ms=now, dry_run=args.dry_run)
         elif args.cmd == "ingest":
-            out = c.ideation.ingest_inbox(now_ms=now)
+            with file_lock(c.config.lock_path):
+                out = c.ideation.ingest_inbox(now_ms=now)
         elif args.cmd == "reap":
-            out = c.dispatch.reap_results(now_ms=now)
+            with file_lock(c.config.lock_path):
+                out = c.dispatch.reap_results(now_ms=now)
         elif args.cmd == "ledger":
             out = c.report.generate_ledger(now_ms=now)
         elif args.cmd == "report":
             out = c.report.dispatch_report(now_ms=now, force=args.force, dry_run=args.dry_run)
         elif args.cmd == "compact":
-            out = c.maintenance.compact(now_ms=now)
+            with file_lock(c.config.lock_path):
+                out = c.maintenance.compact(now_ms=now)
         elif args.cmd == "cleanup":
-            out = c.maintenance.cleanup(now_ms=now)
+            with file_lock(c.config.lock_path):
+                out = c.maintenance.cleanup(now_ms=now)
         elif args.cmd == "morning-sweep":
-            out = c.maintenance.morning_sweep(
-                hours=args.hours, dry_run=args.dry_run, now_ms=now
-            )
+            with file_lock(c.config.lock_path):
+                out = c.maintenance.morning_sweep(
+                    hours=args.hours, dry_run=args.dry_run, now_ms=now
+                )
         elif args.cmd == "status":
             today = day_key(now, tz_h)
             active = c.store.list_active()
@@ -187,31 +196,38 @@ def main(argv: list[str] | None = None) -> int:
                 ],
             }
         elif args.cmd == "approve":
-            out = c.approval.approve(args.id, now_ms=now)
+            with file_lock(c.config.lock_path):
+                out = c.approval.approve(args.id, now_ms=now)
         elif args.cmd == "drop":
-            out = c.approval.drop(args.id, args.reason, now_ms=now)
+            with file_lock(c.config.lock_path):
+                out = c.approval.drop(args.id, args.reason, now_ms=now)
         elif args.cmd == "feedback":
-            out = c.approval.feedback(args.id, args.vote, now_ms=now)
+            with file_lock(c.config.lock_path):
+                out = c.approval.feedback(args.id, args.vote, now_ms=now)
         elif args.cmd == "set-level":
-            out = c.approval.set_level(args.id, args.level, now_ms=now)
+            with file_lock(c.config.lock_path):
+                out = c.approval.set_level(args.id, args.level, now_ms=now)
         elif args.cmd == "pause":
-            ctrl = c.store.load_control()
-            ctrl.paused = True
-            ctrl.updated_at = now
-            c.store.save_control(ctrl)
-            out = {"ok": True, "paused": True, "direction": ctrl.direction}
+            with file_lock(c.config.lock_path):
+                ctrl = c.store.load_control()
+                ctrl.paused = True
+                ctrl.updated_at = now
+                c.store.save_control(ctrl)
+                out = {"ok": True, "paused": True, "direction": ctrl.direction}
         elif args.cmd == "resume":
-            ctrl = c.store.load_control()
-            ctrl.paused = False
-            ctrl.updated_at = now
-            c.store.save_control(ctrl)
-            out = {"ok": True, "paused": False, "direction": ctrl.direction}
+            with file_lock(c.config.lock_path):
+                ctrl = c.store.load_control()
+                ctrl.paused = False
+                ctrl.updated_at = now
+                c.store.save_control(ctrl)
+                out = {"ok": True, "paused": False, "direction": ctrl.direction}
         elif args.cmd == "direction":
-            ctrl = c.store.load_control()
-            ctrl.direction = " ".join(args.text).strip()
-            ctrl.updated_at = now
-            c.store.save_control(ctrl)
-            out = {"ok": True, "paused": ctrl.paused, "direction": ctrl.direction}
+            with file_lock(c.config.lock_path):
+                ctrl = c.store.load_control()
+                ctrl.direction = " ".join(args.text).strip()
+                ctrl.updated_at = now
+                c.store.save_control(ctrl)
+                out = {"ok": True, "paused": ctrl.paused, "direction": ctrl.direction}
         elif args.cmd == "send":
             if args.message is not None:
                 msg = args.message

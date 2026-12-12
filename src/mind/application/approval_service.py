@@ -170,6 +170,8 @@ class ApprovalService:
         level = Level(lvl_key)
         now = now_ms if now_ms is not None else self.clock.now_ms()
         t = self.thoughts.find_by_prefix(thought_id)
+        if t.status == ThoughtStatus.DONE:
+            return {"ok": False, "error": "cannot change level of done thought"}
         t.level = level
         t.expires_at = t.created_at + ttl_ms(level, self.ttl_hours)
 

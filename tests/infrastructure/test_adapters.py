@@ -169,3 +169,48 @@ class TestAdapters(unittest.TestCase):
             mrun.return_value = mock.Mock(returncode=0, stdout='["热点A", "热点B", "热点C"]', stderr="")
             percepts = sense.perceive(SenseContext(now_ms=ts(10), day="2026-12-12"))
         self.assertEqual([p.summary for p in percepts], ["热点A", "热点B"])
+
+    def test_resolve_openclaw_binary_falls_back_to_older_valid_version(self) -> None:
+        from mind.infrastructure.openclaw.cli_client import resolve_openclaw_binary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            v_old = home / "openclaw/.openclaw/tools/node-v24.0.0"
+            (v_old / "bin").mkdir(parents=True)
+            (v_old / "lib/node_modules/openclaw/dist").mkdir(parents=True)
+            node_old = v_old / "bin/node"
+            node_old.write_text("#!/bin/sh\n", encoding="utf-8")
+            node_old.chmod(0o755)
+            entry_old = v_old / "lib/node_modules/openclaw/dist/index.js"
+            entry_old.write_text("", encoding="utf-8")
+
+            # Newer directory exists but lacks openclaw dist
+            v_new = home / "openclaw/.openclaw/tools/node-v26.0.0/bin"
+            v_new.mkdir(parents=True)
+            (v_new / "node").write_text("#!/bin/sh\n", encoding="utf-8")
+            (v_new / "node").chmod(0o755)
+
+            resolved = resolve_openclaw_binary(home)
+            self.assertEqual(resolved, (str(node_old), str(entry_old)))
+
+    def test_get_embedding_filters_by_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SqliteStore(Path(tmp) / "mind.db")
+            store.save_embedding("t1", "model-a", [0.1, 0.2], 1000)
+            self.assertEqual(store.get_embedding("t1", model="model-a"), [0.1, 0.2])
+            self.assertIsNone(store.get_embedding("t1", model="model-b"))
+
+    def test_decompress_zstd_raises_when_no_backend(self) -> None:
+        import builtins
+        from mind.infrastructure.openclaw.session_reader import _decompress_zstd
+
+        real_import = builtins.__import__
+
+        def fake_import(name, *args, **kwargs):
+            if name in ("compression", "zstandard") or name.startswith("compression."):
+                raise ImportError(name)
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch.object(builtins, "__import__", side_effect=fake_import):
+            with self.assertRaises(RuntimeError):
+                _decompress_zstd(b"dummy")

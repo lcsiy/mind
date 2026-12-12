@@ -43,14 +43,15 @@ def resolve_openclaw_binary(home: Path | None = None) -> tuple[str, str] | None:
                 tools_base.glob("node-v*"),
                 key=lambda p: [int(x) if x.isdigit() else 0 for x in re.findall(r"\d+", p.name)],
             )
-            if versions:
-                latest = versions[-1]
-                cand_node = latest / "bin/node"
+            for cand in reversed(versions):
+                cand_node = cand / "bin/node"
+                if not (cand_node.is_file() and os.access(cand_node, os.X_OK)):
+                    continue
                 for cand_entry in (
-                    latest / "lib/node_modules/openclaw/dist/index.js",
-                    latest / "lib/node_modules/openclaw/dist/entry.js",
+                    cand / "lib/node_modules/openclaw/dist/index.js",
+                    cand / "lib/node_modules/openclaw/dist/entry.js",
                 ):
-                    if cand_node.is_file() and cand_entry.is_file():
+                    if cand_entry.is_file():
                         return str(cand_node), str(cand_entry)
         return None
     return node, entry

@@ -320,11 +320,17 @@ class SqliteStore:
             ).fetchall()
             return [self._row_to_thought(r) for r in rows]
 
-    def get_embedding(self, thought_id: str) -> list[float] | None:
+    def get_embedding(self, thought_id: str, model: str | None = None) -> list[float] | None:
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT vector_json FROM embeddings WHERE thought_id = ?", (thought_id,)
-            ).fetchone()
+            if model is not None:
+                row = conn.execute(
+                    "SELECT vector_json FROM embeddings WHERE thought_id = ? AND model = ?",
+                    (thought_id, model),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT vector_json FROM embeddings WHERE thought_id = ?", (thought_id,)
+                ).fetchone()
             if not row:
                 return None
             try:

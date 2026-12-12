@@ -22,7 +22,7 @@ def parse_result_file(thought_id: str, path: Path) -> ExecutionResult | None:
     try:
         raw = path.read_text(encoding="utf-8")
         mtime = int(path.stat().st_mtime * 1000)
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     sig = f"{mtime}:{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]}"
 
@@ -36,7 +36,12 @@ def parse_result_file(thought_id: str, path: Path) -> ExecutionResult | None:
         out_str = str(data.get("outcome") or "").strip().lower()
         if out_str not in ("done", "blocked", "failed"):
             return None
-        artifacts = tuple(str(a) for a in (data.get("artifacts") or []) if str(a).strip())
+        raw_artifacts = data.get("artifacts")
+        if raw_artifacts is None:
+            raw_artifacts = []
+        elif not isinstance(raw_artifacts, list):
+            return None
+        artifacts = tuple(str(a) for a in raw_artifacts if str(a).strip())
         msg_id = data.get("message_id")
         return ExecutionResult(
             thought_id=thought_id,
@@ -102,11 +107,18 @@ class DispatchService:
         self._get_last_owner_active_ms = get_last_owner_active_ms or (lambda: 0)
         self._record_execution = record_execution_fn
 
-    def _find_result_file(self, thought_id: str) -> Path | None:
-        for ext in (".json", ".md"):
-            cand = self.results_dir / f"{thought_id}{ext}"
-            if cand.is_file():
-                return cand
+    def _find_result_file(self, thought) -> Path | None:
+        if thought.attempts > 0:
+            for ext in (".json", ".md"):
+                cand = self.results_dir / f"{thought.id}-a{thought.attempts}{ext}"
+                if cand.is_file():
+                    return cand
+        # Legacy/unattempted compatibility only if not previously reaped for an earlier attempt
+        if thought.result_attempt < 0:
+            for ext in (".json", ".md"):
+                cand = self.results_dir / f"{thought.id}{ext}"
+                if cand.is_file():
+                    return cand
         return None
 
     def reap_results(self, *, now_ms: int | None = None) -> dict[str, Any]:
@@ -118,7 +130,7 @@ class DispatchService:
         expired_leases = 0
 
         for t in active:
-            rfile = self._find_result_file(t.id)
+            rfile = self._find_result_file(t)
             if rfile is not None:
                 parsed = parse_result_file(t.id, rfile)
                 if parsed and (t.result_attempt != t.attempts or t.result_sig != parsed.sig):
@@ -128,10 +140,14 @@ class DispatchService:
                     if parsed.outcome == Outcome.DONE:
                         transition(t, ThoughtStatus.DONE, now, "")
                     elif parsed.outcome == Outcome.BLOCKED:
+                        t.approved = False
+                        t.notified = False
                         transition(t, ThoughtStatus.AWAITING, now, "执行卡住，待处理")
                     elif parsed.outcome == Outcome.FAILED:
-                        if t.attempts >= self.dispatch_policy.cfg.max_attempts:
-                            transition(t, ThoughtStatus.DROPPED, now, "执行失败两次")
+                        max_att = 1 if t.level == Level.L0 else self.dispatch_policy.cfg.max_attempts
+                        if t.attempts >= max_att:
+                            reason = "L0 执行失败（不重试）" if t.level == Level.L0 else "执行失败两次"
+                            transition(t, ThoughtStatus.DROPPED, now, reason)
                         else:
                             transition(t, ThoughtStatus.PENDING, now, "执行失败，待重试")
                     changed.append(t)
@@ -157,8 +173,14 @@ class DispatchService:
                     continue
 
             if t.status == ThoughtStatus.EXECUTING and t.lease_until > 0 and now > t.lease_until:
-                if t.attempts >= self.dispatch_policy.cfg.max_attempts:
-                    transition(t, ThoughtStatus.DROPPED, now, "执行失败两次（租约过期）")
+                max_att = 1 if t.level == Level.L0 else self.dispatch_policy.cfg.max_attempts
+                if t.attempts >= max_att:
+                    reason = (
+                        "L0 租约过期，防止重复发送"
+                        if t.level == Level.L0
+                        else "执行失败两次（租约过期）"
+                    )
+                    transition(t, ThoughtStatus.DROPPED, now, reason)
                 else:
                     transition(t, ThoughtStatus.PENDING, now, "租约过期，待重试")
                 changed.append(t)
@@ -220,7 +242,8 @@ class DispatchService:
             return {"fire": False, "reason": "prompt_empty"}
 
         self.results_dir.mkdir(parents=True, exist_ok=True)
-        result_path = self.results_dir / f"{pick.id}.json"
+        next_attempt = pick.attempts + 1
+        result_path = self.results_dir / f"{pick.id}-a{next_attempt}.json"
         model = self.runtime.main_session_model()
 
         if dry_run:

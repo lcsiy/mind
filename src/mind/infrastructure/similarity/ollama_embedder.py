@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.request
 from difflib import SequenceMatcher
 
@@ -26,12 +27,14 @@ class OllamaSimilarityEngine:
         url: str = "http://localhost:11434/api/embeddings",
         model: str = "qwen3-embedding:0.6b",
         timeout_sec: float = 2.0,
+        cooldown_sec: float = 300.0,
     ) -> None:
         self.enabled = enabled
         self.url = url
         self.model = model
         self.timeout_sec = timeout_sec
-        self._broken = False
+        self.cooldown_sec = cooldown_sec
+        self._broken_until = 0.0
         self._cache: dict[str, list[float]] = {}
 
     @property
@@ -39,7 +42,7 @@ class OllamaSimilarityEngine:
         return self.model
 
     def embed(self, text: str) -> list[float] | None:
-        if not self.enabled or self._broken:
+        if not self.enabled or time.monotonic() < self._broken_until:
             return None
         key = normalize_text(text)
         if key in self._cache:
@@ -56,7 +59,7 @@ class OllamaSimilarityEngine:
                 self._cache[key] = emb
                 return emb
         except Exception:
-            self._broken = True
+            self._broken_until = time.monotonic() + self.cooldown_sec
         return None
 
     def score(
