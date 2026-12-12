@@ -204,7 +204,7 @@ OpenClaw 是 Mind 的一个标准可选宿主适配器（位于 [src/mind/infras
    ```bash
    /path/to/mind/bin/mind tick
    ```
-   `OpenClawAgentRuntime` 会使用独立命名会话（`think_session_key` / `ask_session_key`）与 `--tools "*"` 策略调度后台轮次；`OpenClawNotifier` 通过 `openclaw message send` 投递通知；`OpenClawSessionReader` 只读解码 `event_zstd` 会话记录。
+   `OpenClawAgentRuntime` 会使用独立命名会话（`think_session_key` / `ask_session_key`）与 `--tools "*"` 策略调度后台轮次；`OpenClawNotifier` 通过 `openclaw gateway call send` 经运行中的 Gateway WebSocket RPC 投递通知（避免跨进程直接写 `openclaw-agent.sqlite` 引发会话生命周期冲突）；`OpenClawSessionReader` 只读解码 `event_zstd` 会话记录。
 
 ---
 

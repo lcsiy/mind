@@ -29,7 +29,7 @@ The OpenClaw notifier adapter SHALL implement `Notifier` using the configured Op
 
 #### Scenario: Sending notification via OpenClaw CLI
 - **WHEN** `mind send` runs with `notifier.adapter = "openclaw"`
-- **THEN** the adapter executes `openclaw message send` with configured `--channel` and `--target` and returns structured `DeliveryResult` with `message_id` when present
+- **THEN** the adapter routes delivery through Gateway WebSocket RPC (`openclaw gateway call send`) with configured `channel` and target recipient `to` (avoiding out-of-process SQLite writes) and returns structured `DeliveryResult` with `message_id` when present
 
 ### Requirement: OpenClaw conversation source with configurable speaker labels
 The OpenClaw conversation source adapter SHALL read OpenClaw SQLite transcripts (including `event_zstd` decompression) and format conversation summaries using configured `owner_name` and `agent_name` instead of hardcoded personal names.

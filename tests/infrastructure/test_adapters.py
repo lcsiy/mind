@@ -10,7 +10,11 @@ from pathlib import Path
 from unittest import mock
 
 from mind.domain.models import Level, SenseContext, Thought, ThoughtStatus
-from mind.infrastructure.adapters.openclaw.cli_client import CliResult, resolve_openclaw_binary
+from mind.infrastructure.adapters.openclaw.cli_client import (
+    CliResult,
+    OpenClawCliClient,
+    resolve_openclaw_binary,
+)
 from mind.infrastructure.adapters.openclaw.notifier import OpenClawNotifier
 from mind.infrastructure.adapters.openclaw.runtime import OpenClawAgentRuntime
 from mind.infrastructure.adapters.openclaw.session_reader import (
@@ -280,3 +284,61 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(len(cleaned["removed"]), 1)
         self.assertEqual(cleaned["removed"][0]["id"], "j1")
         self.assertEqual(len(cleaned["reset_sessions"]), 2)
+
+        # Also verify top-level messageId returned directly by gateway RPC send
+        cli.send_message.return_value = CliResult(
+            ok=True,
+            returncode=0,
+            stdout='{"runId": "r1", "messageId": "om_top", "channel": "feishu"}',
+            stderr="",
+            data={"runId": "r1", "messageId": "om_top", "channel": "feishu"},
+        )
+        top_res = OpenClawNotifier(cli, channel="feishu", target="ou_1").send("hi")
+        self.assertTrue(top_res.ok)
+        self.assertEqual(top_res.message_id, "om_top")
+
+    def test_openclaw_cli_send_message_uses_gateway_rpc_and_local_dry_run(self) -> None:
+        client = OpenClawCliClient()
+        with mock.patch.object(client, "run") as mrun:
+            dry = client.send_message(
+                channel="feishu",
+                target="ou_1",
+                message="hello",
+                dry_run=True,
+                idempotency_key="idem-1",
+            )
+            mrun.assert_not_called()
+            self.assertTrue(dry.ok)
+            self.assertEqual(dry.data["via"], "gateway-rpc")
+            self.assertTrue(dry.data["dryRun"])
+            self.assertEqual(dry.data["idempotencyKey"], "idem-1")
+
+            mrun.return_value = CliResult(
+                ok=True,
+                returncode=0,
+                stdout='{"runId": "r1", "messageId": "om_abc", "channel": "feishu"}',
+                stderr="",
+                data={"runId": "r1", "messageId": "om_abc", "channel": "feishu"},
+            )
+            sent = client.send_message(
+                channel="feishu",
+                target="ou_1",
+                message="hello",
+                dry_run=False,
+                idempotency_key="idem-2",
+            )
+            self.assertTrue(sent.ok)
+            args = mrun.call_args.args
+            self.assertEqual(args[:3], ("gateway", "call", "send"))
+            self.assertEqual(args[3], "--params")
+            payload = json.loads(args[4])
+            self.assertEqual(
+                payload,
+                {
+                    "channel": "feishu",
+                    "to": "ou_1",
+                    "message": "hello",
+                    "idempotencyKey": "idem-2",
+                },
+            )
+            self.assertEqual(args[5:], ("--timeout", "30000", "--json"))

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -162,14 +163,46 @@ class OpenClawCliClient:
         target: str,
         message: str,
         dry_run: bool = False,
+        idempotency_key: str | None = None,
     ) -> CliResult:
-        cmd = [
-            "message", "send",
-            "--channel", channel,
-            "--target", target,
-            "--message", message,
-            "--json",
-        ]
+        """Send an outbound channel message via running Gateway WebSocket RPC.
+
+        Using `gateway call send` routes the delivery and session transcript mirroring
+        through the single Gateway process instead of opening `openclaw-agent.sqlite`
+        out-of-process via `openclaw message send`, preventing SQLite lifecycle conflicts.
+        """
+        idem_key = (idempotency_key or "").strip() or uuid.uuid4().hex
         if dry_run:
-            cmd.append("--dry-run")
-        return self.run(*cmd)
+            return CliResult(
+                ok=True,
+                returncode=0,
+                stdout="",
+                stderr="",
+                data={
+                    "action": "send",
+                    "via": "gateway-rpc",
+                    "dryRun": True,
+                    "channel": channel,
+                    "to": target,
+                    "idempotencyKey": idem_key,
+                },
+            )
+        params = json.dumps(
+            {
+                "channel": channel,
+                "to": target,
+                "message": message,
+                "idempotencyKey": idem_key,
+            },
+            ensure_ascii=False,
+        )
+        return self.run(
+            "gateway",
+            "call",
+            "send",
+            "--params",
+            params,
+            "--timeout",
+            "30000",
+            "--json",
+        )
