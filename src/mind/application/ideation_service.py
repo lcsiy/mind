@@ -371,14 +371,18 @@ class IdeationService:
 
             if to_save:
                 self.thoughts.save_many(to_save)
-            processed_files.append(fpath.name)
-            processed_files = processed_files[-200:]
-            processed_set = set(processed_files)
-            self.states.set_json("processed_inbox", {"files": processed_files})
+            if fpath.name not in processed_set:
+                processed_files.append(fpath.name)
             try:
                 shutil.move(str(fpath), str(processed_dir / fpath.name))
             except OSError:
                 pass
+            still_present = {p.name for p in self.inbox_dir.glob("*.json") if p.is_file()}
+            unarchived = [name for name in processed_files if name in still_present]
+            archived_hist = [name for name in processed_files if name not in still_present][-200:]
+            processed_files = unarchived + archived_hist
+            processed_set = set(processed_files)
+            self.states.set_json("processed_inbox", {"files": processed_files})
             files_ok += 1
             self.events.publish(
                 ThoughtIngested(
