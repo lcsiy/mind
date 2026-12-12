@@ -8,12 +8,27 @@ from pathlib import Path
 from typing import Any
 
 from mind.domain.events import EventBus, LeaseExpired, ThoughtCompleted, ThoughtDispatched
-from mind.domain.models import ExecutionResult, Level, Outcome, ThoughtStatus, normalize_text
+from mind.domain.models import (
+    ExecutionResult,
+    Level,
+    Outcome,
+    PromptIdentity,
+    ThoughtStatus,
+    normalize_text,
+)
 from mind.domain.policies.dispatch import DispatchPolicy
 from mind.domain.policies.filters import ExpiryConfig, evaluate_expiry
 from mind.domain.policies.time_window import day_key
-from mind.domain.ports import AgentRuntime, BankViewProjector, Clock, StateRepository, ThoughtRepository
+from mind.domain.ports import (
+    AgentRuntime,
+    BankViewProjector,
+    Clock,
+    ConversationSource,
+    StateRepository,
+    ThoughtRepository,
+)
 from mind.domain.state_machine import transition
+from mind.shared.templates import render_template
 
 _OUTCOME_RE = re.compile(r"^\s*(?:-\s*)?outcome:\s*(done|blocked|failed)\b", re.IGNORECASE)
 
@@ -80,15 +95,16 @@ class DispatchService:
         states: StateRepository,
         runtime: AgentRuntime,
         projector: BankViewProjector,
+        conversation: ConversationSource,
         dispatch_policy: DispatchPolicy,
         events: EventBus,
         prompt_path: Path,
         results_dir: Path,
-        owner_id: str,
         mind_bin: Path,
+        identity: PromptIdentity = PromptIdentity(),
+        bank_path: Path | None = None,
         l0_max_age_min: int = 15,
         tz_offset_hours: int = 8,
-        get_last_owner_active_ms=None,
         record_execution_fn=None,
     ) -> None:
         self.clock = clock
@@ -96,15 +112,16 @@ class DispatchService:
         self.states = states
         self.runtime = runtime
         self.projector = projector
+        self.conversation = conversation
         self.dispatch_policy = dispatch_policy
         self.events = events
         self.prompt_path = Path(prompt_path)
         self.results_dir = Path(results_dir)
-        self.owner_id = owner_id
         self.mind_bin = Path(mind_bin)
+        self.identity = identity
+        self.bank_path = Path(bank_path) if bank_path is not None else Path("thought-bank.md")
         self.expiry_cfg = ExpiryConfig(l0_max_age_min=l0_max_age_min)
         self.tz_offset_hours = tz_offset_hours
-        self._get_last_owner_active_ms = get_last_owner_active_ms or (lambda: 0)
         self._record_execution = record_execution_fn
 
     def _find_result_file(self, thought) -> Path | None:
@@ -222,7 +239,7 @@ class DispatchService:
         control = self.states.load_control()
         dispatch_state = self.states.load_dispatch(day, horizon_ms, now)
         active = self.thoughts.list_active()
-        last_active = int(self._get_last_owner_active_ms() or 0)
+        last_active = int(self.conversation.get_last_owner_active_ms() or 0)
 
         decision = self.dispatch_policy.select(
             now_ms=now,
@@ -244,7 +261,7 @@ class DispatchService:
         self.results_dir.mkdir(parents=True, exist_ok=True)
         next_attempt = pick.attempts + 1
         result_path = self.results_dir / f"{pick.id}-a{next_attempt}.json"
-        model = self.runtime.main_session_model()
+        model = self.runtime.preferred_model()
 
         if dry_run:
             return {
@@ -255,15 +272,22 @@ class DispatchService:
                 "model": model,
             }
 
-        prompt = (
-            template.replace("{{ID}}", pick.id)
-            .replace("{{LEVEL}}", pick.level.value)
-            .replace("{{DATE}}", pick.date)
-            .replace("{{SOURCE}}", pick.source or "未知")
-            .replace("{{CONTENT}}", pick.content)
-            .replace("{{RESULT_PATH}}", str(result_path))
-            .replace("{{OWNER_ID}}", self.owner_id)
-            .replace("{{MIND_BIN}}", str(self.mind_bin))
+        prompt = render_template(
+            template,
+            {
+                "ID": pick.id,
+                "LEVEL": pick.level.value,
+                "DATE": pick.date,
+                "SOURCE": pick.source or "未知",
+                "CONTENT": pick.content,
+                "RESULT_PATH": str(result_path),
+                "OWNER_ID": self.identity.owner_id,
+                "OWNER_NAME": self.identity.owner_name,
+                "AGENT_NAME": self.identity.agent_name,
+                "CHANNEL": self.identity.channel,
+                "BANK_PATH": str(self.bank_path),
+                "MIND_BIN": str(self.mind_bin),
+            },
         )
 
         if not self.runtime.dispatch_exec(pick.id, prompt, model):

@@ -18,6 +18,7 @@ from mind.domain.events import (
 )
 from mind.domain.models import (
     Level,
+    PromptIdentity,
     RawThought,
     Thought,
     ThoughtStatus,
@@ -30,10 +31,12 @@ from mind.domain.ports import (
     AgentRuntime,
     BankViewProjector,
     Clock,
+    ConversationSource,
     PerceptRepository,
     StateRepository,
     ThoughtRepository,
 )
+from mind.shared.templates import render_template
 
 _RE_FENCE = re.compile(r"^```(?:json)?\s*\n?(.*?)\n?```\s*$", re.DOTALL | re.IGNORECASE)
 
@@ -96,15 +99,18 @@ class IdeationService:
         runtime: AgentRuntime,
         projector: BankViewProjector,
         perception: PerceptionService,
+        conversation: ConversationSource,
         rhythm_policy: RhythmPolicy,
         filter_pipeline: FilterPipeline,
         events: EventBus,
         prompt_path: Path,
         inbox_dir: Path,
         ttl_hours: dict[Level, int],
+        identity: PromptIdentity = PromptIdentity(),
+        bank_path: Path | None = None,
+        mind_bin: Path | None = None,
         resonance_done_days: int = 7,
         tz_offset_hours: int = 8,
-        get_last_owner_active_ms=None,
     ) -> None:
         self.clock = clock
         self.thoughts = thoughts
@@ -113,15 +119,18 @@ class IdeationService:
         self.runtime = runtime
         self.projector = projector
         self.perception = perception
+        self.conversation = conversation
         self.rhythm_policy = rhythm_policy
         self.filter_pipeline = filter_pipeline
         self.events = events
         self.prompt_path = Path(prompt_path)
         self.inbox_dir = Path(inbox_dir)
         self.ttl_hours = ttl_hours
+        self.identity = identity
+        self.bank_path = Path(bank_path) if bank_path is not None else Path("thought-bank.md")
+        self.mind_bin = Path(mind_bin) if mind_bin is not None else Path("mind")
         self.resonance_done_days = resonance_done_days
         self.tz_offset_hours = tz_offset_hours
-        self._get_last_owner_active_ms = get_last_owner_active_ms or (lambda: 0)
 
     def _active_summary(self) -> str:
         active = self.thoughts.list_active()
@@ -162,7 +171,7 @@ class IdeationService:
         day = day_key(now, self.tz_offset_hours)
         control = self.states.load_control()
         rhythm = self.states.load_rhythm(day)
-        last_active = int(self._get_last_owner_active_ms() or 0)
+        last_active = int(self.conversation.get_last_owner_active_ms() or 0)
 
         decision = self.rhythm_policy.evaluate(
             now_ms=now,
@@ -189,7 +198,7 @@ class IdeationService:
         self.inbox_dir.mkdir(parents=True, exist_ok=True)
         run_id = str(now)
         inbox_file = self.inbox_dir / f"{run_id}.json"
-        model = self.runtime.main_session_model()
+        model = self.runtime.preferred_model()
 
         if dry_run:
             return {
@@ -201,13 +210,22 @@ class IdeationService:
             }
 
         bundle = self.perception.perceive(now_ms=now)
-        prompt = (
-            template.replace("{{RUN_ID}}", run_id)
-            .replace("{{INBOX_PATH}}", str(inbox_file))
-            .replace("{{DIRECTION}}", control.direction or "（无）")
-            .replace("{{ACTIVE_SUMMARY}}", self._active_summary())
-            .replace("{{RECENT_CHAT}}", bundle.recent_chat_text)
-            .replace("{{PERCEPTS}}", self._format_percepts_block(now, bundle))
+        prompt = render_template(
+            template,
+            {
+                "RUN_ID": run_id,
+                "INBOX_PATH": str(inbox_file),
+                "DIRECTION": control.direction or "（无）",
+                "ACTIVE_SUMMARY": self._active_summary(),
+                "RECENT_CHAT": bundle.recent_chat_text,
+                "PERCEPTS": self._format_percepts_block(now, bundle),
+                "OWNER_NAME": self.identity.owner_name,
+                "AGENT_NAME": self.identity.agent_name,
+                "OWNER_ID": self.identity.owner_id,
+                "CHANNEL": self.identity.channel,
+                "BANK_PATH": str(self.bank_path),
+                "MIND_BIN": str(self.mind_bin),
+            },
         )
 
         if not self.runtime.dispatch_think(run_id, prompt, model):

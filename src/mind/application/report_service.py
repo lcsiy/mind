@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from mind.domain.events import EventBus, LedgerGenerated, ReportDispatched
-from mind.domain.models import Level, ThoughtStatus
+from mind.domain.models import Level, PromptIdentity, ThoughtStatus
 from mind.domain.policies.time_window import day_key
 from mind.domain.ports import (
     AgentRuntime,
@@ -14,7 +14,8 @@ from mind.domain.ports import (
     StateRepository,
     ThoughtRepository,
 )
-from mind.infrastructure.persistence.markdown_bank import atomic_write
+from mind.shared.fs import atomic_write
+from mind.shared.templates import render_template
 
 
 class ReportService:
@@ -30,8 +31,8 @@ class ReportService:
         prompt_path: Path,
         reports_dir: Path,
         bank_path: Path,
-        owner_id: str,
         mind_bin: Path,
+        identity: PromptIdentity = PromptIdentity(),
         max_pulses_per_day: int = 0,
         recent_dedupe_days: int = 3,
         tz_offset_hours: int = 8,
@@ -45,8 +46,8 @@ class ReportService:
         self.prompt_path = Path(prompt_path)
         self.reports_dir = Path(reports_dir)
         self.bank_path = Path(bank_path)
-        self.owner_id = owner_id
         self.mind_bin = Path(mind_bin)
+        self.identity = identity
         self.max_pulses_per_day = max_pulses_per_day
         self.recent_dedupe_days = recent_dedupe_days
         self.tz_offset_hours = tz_offset_hours
@@ -152,13 +153,19 @@ class ReportService:
         if not ledger_path.is_file():
             self.generate_ledger(now_ms=now)
 
-        prompt = (
-            template.replace("{{LEDGER_PATH}}", str(ledger_path))
-            .replace("{{BANK_PATH}}", str(self.bank_path))
-            .replace("{{OWNER_ID}}", self.owner_id)
-            .replace("{{MIND_BIN}}", str(self.mind_bin))
+        prompt = render_template(
+            template,
+            {
+                "LEDGER_PATH": str(ledger_path),
+                "BANK_PATH": str(self.bank_path),
+                "OWNER_ID": self.identity.owner_id,
+                "OWNER_NAME": self.identity.owner_name,
+                "AGENT_NAME": self.identity.agent_name,
+                "CHANNEL": self.identity.channel,
+                "MIND_BIN": str(self.mind_bin),
+            },
         )
-        model = self.runtime.main_session_model()
+        model = self.runtime.preferred_model()
         if dry_run:
             return {"fire": True, "dry_run": True, "day": today, "model": model}
 

@@ -1,4 +1,4 @@
-"""Read-only SQLite reader for OpenClaw main DM session (supports event_zstd)."""
+"""OpenClaw ConversationSource implementation (read-only SQLite reader supporting event_zstd)."""
 from __future__ import annotations
 
 import json
@@ -143,22 +143,27 @@ def _format_model_spec(provider: str | None, model: str | None) -> str | None:
 
 
 class OpenClawSessionReader:
-    """Safe read-only reader for OpenClaw agent SQLite database."""
+    """Safe read-only ConversationSource backed by OpenClaw agent SQLite database."""
 
     def __init__(
         self,
         db_path: Path | str,
         main_session_key: str,
         owner_id: str,
+        *,
+        owner_name: str = "Owner",
+        agent_name: str = "Assistant",
         tz_offset_hours: int = 8,
     ) -> None:
-        self.db_path = Path(db_path)
+        self.db_path = Path(db_path) if str(db_path).strip() else None
         self.main_session_key = main_session_key
         self.owner_id = owner_id
+        self.owner_name = owner_name or "Owner"
+        self.agent_name = agent_name or "Assistant"
         self.tz_offset_hours = tz_offset_hours
 
     def _open_ro(self) -> sqlite3.Connection | None:
-        if not self.db_path.exists():
+        if self.db_path is None or not self.db_path.is_file():
             return None
         try:
             return sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=5.0)
@@ -168,6 +173,8 @@ class OpenClawSessionReader:
     def _resolve_session_ids(
         self, db: sqlite3.Connection, max_windows: int = 3
     ) -> list[str]:
+        if not self.main_session_key:
+            return []
         sids: list[str] = []
         try:
             row = db.execute(
@@ -195,9 +202,9 @@ class OpenClawSessionReader:
         if msg.get("role") != "user":
             return False
         meta = msg.get("__openclaw") or {}
-        return meta.get("senderIsOwner") is True or str(meta.get("senderId", "")).startswith(
-            self.owner_id
-        )
+        if meta.get("senderIsOwner") is True:
+            return True
+        return bool(self.owner_id) and str(meta.get("senderId", "")).startswith(self.owner_id)
 
     def get_last_owner_active_ms(self) -> int:
         db = self._open_ro()
@@ -232,7 +239,6 @@ class OpenClawSessionReader:
                             break
                 return best
 
-            # Fallback for simplified schemas without session_nodes
             where_only = "WHERE message_role = 'user'" if has_role else ""
             rows = db.execute(
                 f"SELECT created_at, event_json, {select_zstd} "
@@ -251,6 +257,8 @@ class OpenClawSessionReader:
             db.close()
 
     def get_main_session_model(self) -> str | None:
+        if not self.main_session_key:
+            return None
         db = self._open_ro()
         if db is None:
             return None
@@ -381,20 +389,24 @@ class OpenClawSessionReader:
             lu_str = datetime.fromtimestamp(last_user / 1000, tz).strftime("%m-%d %H:%M")
             header = (
                 f"（主会话近期原话，按时间正序；当前 {now_str}，"
-                f"Leng 最后发言于 {lu_str}，{_format_age(now_ms, last_user)}）"
+                f"{self.owner_name} 最后发言于 {lu_str}，{_format_age(now_ms, last_user)}）"
             )
         else:
-            header = f"（主会话近期记录，按时间正序；当前 {now_str}，近期窗口内 Leng 尚未发言）"
+            header = (
+                f"（主会话近期记录，按时间正序；当前 {now_str}，"
+                f"近期窗口内 {self.owner_name} 尚未发言）"
+            )
 
         entries: list[str] = []
         for m in msgs:
             ts_str = datetime.fromtimestamp(m.created_at / 1000, tz).strftime("%m-%d %H:%M")
             if m.kind == "user":
-                speaker, body = "Leng", _normalize_multiline(m.text, 600)
+                speaker, body = self.owner_name, _normalize_multiline(m.text, 600)
             elif m.kind == "assistant":
-                speaker, body = "D", _normalize_multiline(m.text, 450)
+                speaker, body = self.agent_name, _normalize_multiline(m.text, 450)
             else:
-                speaker, body = "D（主动消息）", _normalize_multiline(m.text, 240)
+                speaker = f"{self.agent_name}（主动消息）"
+                body = _normalize_multiline(m.text, 240)
             entries.append(f"- [{ts_str}] {speaker}: " + body.replace("\n", "\n  "))
 
         selected: list[str] = []

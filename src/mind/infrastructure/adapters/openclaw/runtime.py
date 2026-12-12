@@ -1,23 +1,28 @@
 """AgentRuntime adapter dispatching OpenClaw one-shot agent turns."""
 from __future__ import annotations
 
-from mind.infrastructure.openclaw.cli_client import OpenClawCliClient
-from mind.infrastructure.openclaw.session_reader import OpenClawSessionReader
+from typing import Any
+
+from mind.infrastructure.adapters.openclaw.cli_client import OpenClawCliClient
+from mind.infrastructure.adapters.openclaw.session_reader import OpenClawSessionReader
 
 
 class OpenClawAgentRuntime:
+    """Implements AgentRuntime via OpenClaw cron one-shot jobs & ACP named sessions."""
+
     def __init__(
         self,
         cli: OpenClawCliClient,
         sessions: OpenClawSessionReader,
         *,
-        think_session_key: str,
-        ask_session_key: str,
+        think_session_key: str = "agent:main:mind-think",
+        ask_session_key: str = "agent:main:mind-ask",
         job_delay: str = "30s",
         think_timeout_sec: int = 900,
         exec_timeout_sec: int = 600,
         ask_timeout_sec: int = 300,
         report_timeout_sec: int = 600,
+        job_prefixes: tuple[str, ...] = ("mind-run-",),
     ) -> None:
         self.cli = cli
         self.sessions = sessions
@@ -28,13 +33,10 @@ class OpenClawAgentRuntime:
         self.exec_timeout_sec = exec_timeout_sec
         self.ask_timeout_sec = ask_timeout_sec
         self.report_timeout_sec = report_timeout_sec
+        self.job_prefixes = job_prefixes
 
-    def main_session_model(self) -> str | None:
+    def preferred_model(self) -> str | None:
         return self.sessions.get_main_session_model()
-
-    def sync_managed_models(self, model: str) -> bool:
-        # One-shot runs pass --model explicitly at dispatch time; nothing permanent to sync.
-        return True
 
     def dispatch_think(self, run_id: str, prompt: str, model: str | None) -> bool:
         res = self.cli.cron_add(
@@ -96,17 +98,15 @@ class OpenClawAgentRuntime:
         )
         return res.ok
 
-    def cleanup_stale_jobs(
-        self, prefixes: tuple[str, ...], max_age_ms: int, now_ms: int
-    ) -> list[dict]:
-        removed: list[dict] = []
+    def maintenance_cleanup(self, stale_age_ms: int, now_ms: int) -> dict[str, Any]:
+        removed: list[dict[str, Any]] = []
         for job in self.cli.cron_list():
             name = str(job.get("name") or "")
-            if not name.startswith(prefixes):
+            if not name.startswith(self.job_prefixes):
                 continue
             created = int(job.get("createdAtMs") or 0)
             enabled = job.get("enabled", True)
-            stale = bool(created and now_ms - created > max_age_ms)
+            stale = bool(created and now_ms - created > stale_age_ms)
             if (not enabled) or stale:
                 jid = str(job.get("id") or "")
                 if jid:
@@ -118,15 +118,19 @@ class OpenClawAgentRuntime:
                         "enabled": enabled,
                         "stale": stale,
                     })
-        return removed
 
-    def reset_sessions(self, session_keys: tuple[str, ...]) -> list[dict]:
-        out: list[dict] = []
-        for key in session_keys:
+        reset_sessions: list[dict[str, Any]] = []
+        for key in (self.think_session_key, self.ask_session_key):
+            if not key:
+                continue
             res = self.cli.sessions_delete(key)
-            out.append({
+            reset_sessions.append({
                 "key": key,
                 "ok": res.ok,
                 "rc": res.returncode,
             })
-        return out
+
+        return {
+            "removed": removed,
+            "reset_sessions": reset_sessions,
+        }

@@ -180,3 +180,25 @@ class SenseContext:
     day: str
     direction: str = ""
     last_owner_active_ms: int = 0
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    """Structured result from sending a message through a Notifier port."""
+
+    ok: bool
+    channel: str = ""
+    message_id: str | None = None
+    detail: dict[str, Any] = field(default_factory=dict)
+    error: str = ""
+    dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class PromptIdentity:
+    """Host-neutral identity metadata substituted into cognitive prompt templates."""
+
+    owner_name: str = "Owner"
+    agent_name: str = "Assistant"
+    owner_id: str = ""
+    channel: str = "direct_message"

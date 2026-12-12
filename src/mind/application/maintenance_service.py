@@ -28,8 +28,6 @@ class MaintenanceService:
         max_active_pending: int = 200,
         resonance_done_days: int = 7,
         stale_job_hours: int = 6,
-        job_prefixes: tuple[str, ...] = ("mind-run-",),
-        named_sessions: tuple[str, ...] = ("agent:main:mind-think", "agent:main:mind-ask"),
     ) -> None:
         self.clock = clock
         self.thoughts = thoughts
@@ -40,8 +38,6 @@ class MaintenanceService:
         self.max_active_pending = max_active_pending
         self.resonance_done_days = resonance_done_days
         self.stale_job_ms = max(1, stale_job_hours) * 3_600_000
-        self.job_prefixes = job_prefixes
-        self.named_sessions = named_sessions
 
     def morning_sweep(
         self,
@@ -69,7 +65,7 @@ class MaintenanceService:
                     t,
                     ThoughtStatus.DROPPED,
                     now,
-                    f"{hours}h 没等到他抬头，自查收走",
+                    f"{hours}h 未获响应，自动收起",
                 )
             self.thoughts.save_many(stale)
             self.projector.render_active(self.thoughts.list_active())
@@ -134,20 +130,19 @@ class MaintenanceService:
 
     def cleanup(self, *, now_ms: int | None = None) -> dict[str, Any]:
         now = now_ms if now_ms is not None else self.clock.now_ms()
-        removed = self.runtime.cleanup_stale_jobs(
-            self.job_prefixes, self.stale_job_ms, now
-        )
-        reset_sessions = self.runtime.reset_sessions(self.named_sessions)
+        details = self.runtime.maintenance_cleanup(self.stale_job_ms, now)
+        cleanup_ok = bool(details.get("ok", details.get("command_ok", True)))
+        removed = list(details.get("removed") or [])
+        reset_sessions = list(details.get("reset_sessions") or [])
         self.events.publish(
             MaintenanceCompleted(
                 ts=now,
                 action="cleanup",
                 count=len(removed),
-                detail=f"reset_sessions={len(reset_sessions)}",
+                detail=f"ok={cleanup_ok} reset_sessions={len(reset_sessions)}",
             )
         )
         return {
-            "ok": True,
-            "removed": removed,
-            "reset_sessions": reset_sessions,
+            **details,
+            "ok": cleanup_ok,
         }

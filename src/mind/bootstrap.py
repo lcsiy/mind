@@ -1,8 +1,10 @@
-"""Composition root wiring Domain, Application, and Infrastructure."""
+"""Composition root wiring Domain, Application, and Pluggable Infrastructure Adapters."""
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+from dataclasses import dataclass
 
 from mind.application.approval_service import ApprovalService
 from mind.application.dispatch_service import DispatchService
@@ -10,8 +12,10 @@ from mind.application.ideation_service import IdeationService
 from mind.application.maintenance_service import MaintenanceService
 from mind.application.perception_service import PerceptionService
 from mind.application.report_service import ReportService
+from mind.application.sense_registry import SenseRegistry
 from mind.application.tick_coordinator import TickCoordinator
 from mind.domain.events import EventBus
+from mind.domain.models import PromptIdentity
 from mind.domain.policies.dispatch import DispatchConfig, DispatchPolicy
 from mind.domain.policies.filters import (
     ApprovalGateFilter,
@@ -22,13 +26,11 @@ from mind.domain.policies.filters import (
 )
 from mind.domain.policies.rhythm import RhythmConfig, RhythmPolicy
 from mind.domain.policies.scoring import DefaultScoringStrategy
-from mind.domain.policies.time_window import TimeWindow
+from mind.domain.ports import AgentRuntime, ConversationSource, Notifier
+from mind.infrastructure.adapters.registry import AdapterRegistry, default_adapter_registry
 from mind.infrastructure.clock import SystemClock
 from mind.infrastructure.config import MindConfig, load_config
 from mind.infrastructure.observability.jsonl_logger import JsonlAuditLogger
-from mind.infrastructure.openclaw.agent_runtime import OpenClawAgentRuntime
-from mind.infrastructure.openclaw.cli_client import OpenClawCliClient
-from mind.infrastructure.openclaw.session_reader import OpenClawSessionReader
 from mind.infrastructure.persistence.markdown_bank import MarkdownBankProjector
 from mind.infrastructure.persistence.sqlite_store import SqlitePerceptAdapter, SqliteStore
 from mind.infrastructure.senses import (
@@ -36,7 +38,6 @@ from mind.infrastructure.senses import (
     CommandSense,
     MemoryGlimpseSense,
     RecentChatSense,
-    SenseRegistry,
 )
 from mind.infrastructure.similarity.ollama_embedder import OllamaSimilarityEngine
 
@@ -48,9 +49,9 @@ class MindContainer:
     store: SqliteStore
     events: EventBus
     registry: SenseRegistry
-    cli: OpenClawCliClient
-    session_reader: OpenClawSessionReader
-    runtime: OpenClawAgentRuntime
+    conversation: ConversationSource
+    runtime: AgentRuntime
+    notifier: Notifier
     projector: MarkdownBankProjector
     perception: PerceptionService
     ideation: IdeationService
@@ -61,19 +62,24 @@ class MindContainer:
     coordinator: TickCoordinator
 
 
+def _resolve_sense_path(raw_val: Any, home: Path) -> Path:
+    p = Path(str(raw_val)).expanduser()
+    return p if p.is_absolute() else (home / p).resolve()
+
+
 def _build_sense_registry(
     cfg: MindConfig,
-    session_reader: OpenClawSessionReader,
+    conversation: ConversationSource,
 ) -> SenseRegistry:
     registry = SenseRegistry()
     raw = cfg.senses_raw
     ttl_h = cfg.perception.percept_ttl_hours
-    tz_h = cfg.openclaw.timezone_offset_hours
+    tz_h = cfg.mind.timezone_offset_hours
 
     rc_cfg = raw.get("recent_chat", {})
     registry.register(
         RecentChatSense(
-            session_reader,
+            conversation,
             enabled=bool(rc_cfg.get("enabled", True)),
             max_interactive=int(rc_cfg.get("max_interactive", 16)),
             max_proactive=int(rc_cfg.get("max_proactive", 5)),
@@ -85,7 +91,7 @@ def _build_sense_registry(
     mg_cfg = raw.get("memory_glimpse", {})
     registry.register(
         MemoryGlimpseSense(
-            cfg.openclaw.workspace_dir,
+            cfg.mind.memory_dir,
             enabled=bool(mg_cfg.get("enabled", True)),
             max_chars=int(mg_cfg.get("max_chars", 1500)),
             ttl_hours=ttl_h,
@@ -93,24 +99,26 @@ def _build_sense_registry(
         )
     )
 
-    bili_cfg = raw.get("bilibili", {})
-    registry.register(
-        BilibiliSense(
-            call_script=str(
-                bili_cfg.get("call_script", "/home/administrator/.openclaw/bili-scroll/call.py")
-            ),
-            config_path=bili_cfg.get(
-                "config_path", "/home/administrator/.openclaw/bili-scroll/config.json"
-            ),
-            keywords=list(bili_cfg.get("keywords", [])),
-            enabled=bool(bili_cfg.get("enabled", True)),
-            weight=float(bili_cfg.get("weight", 1.0)),
-            cooldown_min=int(bili_cfg.get("cooldown_min", 90)),
-            timeout_sec=int(bili_cfg.get("timeout_sec", 25)),
-            max_items=int(bili_cfg.get("max_items", 3)),
-            ttl_hours=ttl_h,
-        )
-    )
+    bili_cfg = raw.get("bilibili")
+    if isinstance(bili_cfg, dict):
+        call_script = str(bili_cfg.get("call_script") or "").strip()
+        if call_script:
+            raw_bili_cfg = str(bili_cfg.get("config_path") or "").strip()
+            registry.register(
+                BilibiliSense(
+                    call_script=_resolve_sense_path(call_script, cfg.home),
+                    config_path=_resolve_sense_path(raw_bili_cfg, cfg.home)
+                    if raw_bili_cfg
+                    else None,
+                    keywords=list(bili_cfg.get("keywords", [])),
+                    enabled=bool(bili_cfg.get("enabled", True)),
+                    weight=float(bili_cfg.get("weight", 1.0)),
+                    cooldown_min=int(bili_cfg.get("cooldown_min", 90)),
+                    timeout_sec=int(bili_cfg.get("timeout_sec", 25)),
+                    max_items=int(bili_cfg.get("max_items", 3)),
+                    ttl_hours=ttl_h,
+                )
+            )
 
     for cmd_cfg in raw.get("commands", []):
         if not isinstance(cmd_cfg, dict):
@@ -136,37 +144,33 @@ def _build_sense_registry(
     return registry
 
 
-def build_container(config_path: Path | str | None = None) -> MindContainer:
+def build_container(
+    config_path: Path | str | None = None,
+    *,
+    adapters: AdapterRegistry | None = None,
+) -> MindContainer:
     cfg = load_config(config_path)
+    adapter_reg = adapters or default_adapter_registry()
+
     clock = SystemClock()
     store = SqliteStore(cfg.db_path)
     percept_repo = SqlitePerceptAdapter(store)
     events = EventBus()
-    logger = JsonlAuditLogger(cfg.logs_dir, cfg.openclaw.timezone_offset_hours)
+    tz_h = cfg.mind.timezone_offset_hours
+    logger = JsonlAuditLogger(cfg.logs_dir, tz_h)
     events.subscribe_all(logger.handle)
 
-    cli = OpenClawCliClient()
-    session_reader = OpenClawSessionReader(
-        db_path=cfg.openclaw.session_db,
-        main_session_key=cfg.openclaw.main_session_key,
-        owner_id=cfg.openclaw.owner_id,
-        tz_offset_hours=cfg.openclaw.timezone_offset_hours,
-    )
-    runtime = OpenClawAgentRuntime(
-        cli=cli,
-        sessions=session_reader,
-        think_session_key=cfg.openclaw.think_session_key,
-        ask_session_key=cfg.openclaw.ask_session_key,
-        job_delay=cfg.openclaw.job_delay,
-        think_timeout_sec=cfg.openclaw.think_timeout_sec,
-        exec_timeout_sec=cfg.openclaw.exec_timeout_sec,
-        ask_timeout_sec=cfg.openclaw.ask_timeout_sec,
-        report_timeout_sec=cfg.openclaw.report_timeout_sec,
-    )
+    conversation = adapter_reg.create_conversation(cfg)
+    runtime = adapter_reg.create_runtime(cfg, conversation)
+    notifier = adapter_reg.create_notifier(cfg)
+
     projector = MarkdownBankProjector(
-        bank_path=cfg.openclaw.bank_path,
-        archive_dir=cfg.openclaw.archive_dir,
-        tz_offset=cfg.openclaw.timezone_offset_hours,
+        bank_path=cfg.mind.bank_path,
+        archive_dir=cfg.mind.archive_dir,
+        tz_offset=tz_h,
+        bank_title=cfg.mind.bank_title,
+        owner_name=cfg.mind.owner_name,
+        archive_prefix=cfg.mind.archive_prefix,
     )
     similarity = OllamaSimilarityEngine(
         enabled=cfg.similarity.use_embeddings,
@@ -174,10 +178,15 @@ def build_container(config_path: Path | str | None = None) -> MindContainer:
         model=cfg.similarity.model,
         timeout_sec=cfg.similarity.timeout_sec,
     )
-    registry = _build_sense_registry(cfg, session_reader)
+    registry = _build_sense_registry(cfg, conversation)
 
     mind_bin = cfg.home / "bin" / "mind"
-    tz_h = cfg.openclaw.timezone_offset_hours
+    identity = PromptIdentity(
+        owner_name=cfg.mind.owner_name,
+        agent_name=cfg.mind.agent_name,
+        owner_id=cfg.mind.owner_id,
+        channel=cfg.mind.channel,
+    )
 
     rhythm_policy = RhythmPolicy(
         RhythmConfig(
@@ -225,7 +234,7 @@ def build_container(config_path: Path | str | None = None) -> MindContainer:
         percepts=percept_repo,
         states=store,
         events=events,
-        get_last_owner_active_ms=session_reader.get_last_owner_active_ms,
+        conversation=conversation,
         external_sample_prob=cfg.perception.external_sample_prob,
         max_external_per_pulse=cfg.perception.max_external_per_pulse,
         tz_offset_hours=tz_h,
@@ -238,15 +247,18 @@ def build_container(config_path: Path | str | None = None) -> MindContainer:
         runtime=runtime,
         projector=projector,
         perception=perception,
+        conversation=conversation,
         rhythm_policy=rhythm_policy,
         filter_pipeline=filter_pipeline,
         events=events,
         prompt_path=cfg.prompts_dir / "think.md",
         inbox_dir=cfg.inbox_dir,
         ttl_hours=cfg.filters.ttl_hours,
+        identity=identity,
+        bank_path=cfg.mind.bank_path,
+        mind_bin=mind_bin,
         resonance_done_days=cfg.filters.resonance_done_days,
         tz_offset_hours=tz_h,
-        get_last_owner_active_ms=session_reader.get_last_owner_active_ms,
     )
     dispatch = DispatchService(
         clock=clock,
@@ -254,15 +266,16 @@ def build_container(config_path: Path | str | None = None) -> MindContainer:
         states=store,
         runtime=runtime,
         projector=projector,
+        conversation=conversation,
         dispatch_policy=dispatch_policy,
         events=events,
         prompt_path=cfg.prompts_dir / "execute.md",
         results_dir=cfg.results_dir,
-        owner_id=cfg.openclaw.owner_id,
         mind_bin=mind_bin,
+        identity=identity,
+        bank_path=cfg.mind.bank_path,
         l0_max_age_min=cfg.filters.l0_max_age_min,
         tz_offset_hours=tz_h,
-        get_last_owner_active_ms=session_reader.get_last_owner_active_ms,
         record_execution_fn=store.record_execution,
     )
     approval = ApprovalService(
@@ -273,10 +286,11 @@ def build_container(config_path: Path | str | None = None) -> MindContainer:
         projector=projector,
         events=events,
         prompt_path=cfg.prompts_dir / "ask.md",
-        owner_id=cfg.openclaw.owner_id,
         mind_bin=mind_bin,
         ttl_hours=cfg.filters.ttl_hours,
         exec_window=dispatch_policy.window,
+        identity=identity,
+        bank_path=cfg.mind.bank_path,
         batch_size=cfg.ask.batch_size,
         min_interval_min=cfg.ask.min_interval_min,
     )
@@ -290,8 +304,6 @@ def build_container(config_path: Path | str | None = None) -> MindContainer:
         max_active_pending=cfg.dispatch.max_active_pending,
         resonance_done_days=cfg.filters.resonance_done_days,
         stale_job_hours=cfg.schedule.stale_job_hours,
-        job_prefixes=("mind-run-",),
-        named_sessions=(cfg.openclaw.think_session_key, cfg.openclaw.ask_session_key),
     )
     report = ReportService(
         clock=clock,
@@ -302,9 +314,9 @@ def build_container(config_path: Path | str | None = None) -> MindContainer:
         events=events,
         prompt_path=cfg.prompts_dir / "report.md",
         reports_dir=cfg.reports_dir,
-        bank_path=cfg.openclaw.bank_path,
-        owner_id=cfg.openclaw.owner_id,
+        bank_path=cfg.mind.bank_path,
         mind_bin=mind_bin,
+        identity=identity,
         max_pulses_per_day=cfg.rhythm.max_pulses_per_day,
         recent_dedupe_days=cfg.dispatch.recent_dedupe_days,
         tz_offset_hours=tz_h,
@@ -333,9 +345,9 @@ def build_container(config_path: Path | str | None = None) -> MindContainer:
         store=store,
         events=events,
         registry=registry,
-        cli=cli,
-        session_reader=session_reader,
+        conversation=conversation,
         runtime=runtime,
+        notifier=notifier,
         projector=projector,
         perception=perception,
         ideation=ideation,

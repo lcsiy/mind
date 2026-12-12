@@ -11,14 +11,14 @@ from mind.domain.policies.time_window import make_tz
 class MemoryGlimpseSense:
     def __init__(
         self,
-        workspace_dir: Path,
+        memory_dir: Path | str,
         *,
         enabled: bool = True,
         max_chars: int = 1500,
         ttl_hours: int = 12,
         tz_offset_hours: int = 8,
     ) -> None:
-        self.memory_dir = Path(workspace_dir) / "memory"
+        self.memory_dir = Path(memory_dir)
         self._enabled = enabled
         self.max_chars = max_chars
         self.ttl_ms = ttl_hours * 3600 * 1000

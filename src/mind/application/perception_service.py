@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from mind.domain.events import EventBus, PerceptCollected, SenseFailed
 from mind.domain.models import Percept, SenseContext, SenseKind
 from mind.domain.policies.time_window import day_key
-from mind.domain.ports import Clock, PerceptRepository, StateRepository
-from mind.infrastructure.senses.registry import SenseOutcome, SenseRegistry
+from mind.domain.ports import Clock, ConversationSource, PerceptRepository, StateRepository
+from mind.application.sense_registry import SenseOutcome, SenseRegistry
 
 
 @dataclass(frozen=True)
@@ -27,7 +27,7 @@ class PerceptionService:
         percepts: PerceptRepository,
         states: StateRepository,
         events: EventBus,
-        get_last_owner_active_ms,
+        conversation: ConversationSource,
         external_sample_prob: float = 0.50,
         max_external_per_pulse: int = 1,
         tz_offset_hours: int = 8,
@@ -37,7 +37,7 @@ class PerceptionService:
         self.percepts = percepts
         self.states = states
         self.events = events
-        self._get_last_owner_active_ms = get_last_owner_active_ms
+        self.conversation = conversation
         self.external_sample_prob = external_sample_prob
         self.max_external_per_pulse = max_external_per_pulse
         self.tz_offset_hours = tz_offset_hours
@@ -51,7 +51,7 @@ class PerceptionService:
     ) -> PerceptionBundle:
         now = now_ms if now_ms is not None else self.clock.now_ms()
         control = self.states.load_control()
-        last_active = int(self._get_last_owner_active_ms() or 0)
+        last_active = int(self.conversation.get_last_owner_active_ms() or 0)
         ctx = SenseContext(
             now_ms=now,
             day=day_key(now, self.tz_offset_hours),
@@ -72,7 +72,7 @@ class PerceptionService:
             force_sense=force_sense,
         )
 
-        recent_chat_text = "（主会话暂无近期对话记录）"
+        recent_chat_text = "（暂无近期对话记录）"
         memory_glimpse_text = ""
         ext_percepts: list[Percept] = []
         to_persist: list[Percept] = []

@@ -5,11 +5,12 @@ from pathlib import Path
 from typing import Any
 
 from mind.domain.events import ApprovalRequested, EventBus, ThoughtControlled
-from mind.domain.models import Level, ThoughtStatus
+from mind.domain.models import Level, PromptIdentity, ThoughtStatus
 from mind.domain.policies.filters import ttl_ms
 from mind.domain.policies.time_window import TimeWindow
 from mind.domain.ports import AgentRuntime, BankViewProjector, Clock, StateRepository, ThoughtRepository
 from mind.domain.state_machine import RESOLVED_STATUSES, transition
+from mind.shared.templates import render_template
 
 
 class ApprovalService:
@@ -23,10 +24,11 @@ class ApprovalService:
         projector: BankViewProjector,
         events: EventBus,
         prompt_path: Path,
-        owner_id: str,
         mind_bin: Path,
         ttl_hours: dict[Level, int],
         exec_window: TimeWindow,
+        identity: PromptIdentity = PromptIdentity(),
+        bank_path: Path | None = None,
         batch_size: int = 3,
         min_interval_min: int = 10,
     ) -> None:
@@ -37,8 +39,9 @@ class ApprovalService:
         self.projector = projector
         self.events = events
         self.prompt_path = Path(prompt_path)
-        self.owner_id = owner_id
         self.mind_bin = Path(mind_bin)
+        self.identity = identity
+        self.bank_path = Path(bank_path) if bank_path is not None else Path("thought-bank.md")
         self.ttl_hours = ttl_hours
         self.exec_window = exec_window
         self.batch_size = batch_size
@@ -83,13 +86,20 @@ class ApprovalService:
             + "）"
             for t in batch
         ]
-        prompt = (
-            template.replace("{{ITEMS}}", "\n".join(lines))
-            .replace("{{OWNER_ID}}", self.owner_id)
-            .replace("{{MIND_BIN}}", str(self.mind_bin))
+        prompt = render_template(
+            template,
+            {
+                "ITEMS": "\n".join(lines),
+                "OWNER_ID": self.identity.owner_id,
+                "OWNER_NAME": self.identity.owner_name,
+                "AGENT_NAME": self.identity.agent_name,
+                "CHANNEL": self.identity.channel,
+                "BANK_PATH": str(self.bank_path),
+                "MIND_BIN": str(self.mind_bin),
+            },
         )
         ids = tuple(t.id for t in batch)
-        model = self.runtime.main_session_model()
+        model = self.runtime.preferred_model()
 
         if dry_run:
             return {"fire": True, "dry_run": True, "ids": list(ids), "model": model}

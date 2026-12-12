@@ -1,0 +1,44 @@
+# OpenClaw 宿主集成示例配置
+# 使用方法：复制为 config/mind.toml 并替换尖括号中的本机信息（config/mind.toml 默认已被 .gitignore 忽略）
+
+[mind]
+owner_name = "Owner"
+agent_name = "Assistant"
+owner_id = "<your-owner-id>"
+channel = "feishu"
+timezone_offset_hours = 8
+prompts_dir = "config/prompts"
+workspace_dir = "~/.openclaw/workspace"
+memory_dir = "~/.openclaw/workspace/memory"
+bank_path = "~/.openclaw/workspace/memory/thought-bank.md"
+archive_dir = "~/.openclaw/workspace/memory"
+bank_title = "Thought Bank"
+archive_prefix = "thought-bank-archive"
+
+[runtime]
+adapter = "openclaw"
+
+[runtime.openclaw]
+think_session_key = "agent:main:mind-think"
+ask_session_key = "agent:main:mind-ask"
+job_delay = "30s"
+think_timeout_sec = 900
+exec_timeout_sec = 600
+ask_timeout_sec = 300
+report_timeout_sec = 600
+job_prefixes = ["mind-run-"]
+
+[notifier]
+adapter = "openclaw"
+
+[notifier.openclaw]
+channel = "feishu"
+target = "<your-owner-id>"
+
+[conversation]
+adapter = "openclaw"
+
+[conversation.openclaw]
+session_db = "~/.openclaw/agents/main/agent/openclaw-agent.sqlite"
+main_session_key = "agent:main:feishu:direct:<your-owner-id>"
+owner_id = "<your-owner-id>"

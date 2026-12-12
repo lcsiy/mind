@@ -12,9 +12,10 @@ from mind.application.ideation_service import IdeationService
 from mind.application.maintenance_service import MaintenanceService
 from mind.application.perception_service import PerceptionService
 from mind.application.report_service import ReportService
+from mind.application.sense_registry import SenseRegistry
 from mind.application.tick_coordinator import TickCoordinator
 from mind.domain.events import EventBus
-from mind.domain.models import Level, SenseKind, ThoughtStatus
+from mind.domain.models import Level, PromptIdentity, SenseKind, ThoughtStatus
 from mind.domain.policies.dispatch import DispatchConfig, DispatchPolicy
 from mind.domain.policies.filters import (
     ApprovalGateFilter,
@@ -29,8 +30,14 @@ from mind.domain.policies.scoring import DefaultScoringStrategy
 from mind.domain.policies.time_window import TimeWindow
 from mind.infrastructure.persistence.markdown_bank import MarkdownBankProjector
 from mind.infrastructure.persistence.sqlite_store import SqlitePerceptAdapter, SqliteStore
-from mind.infrastructure.senses.registry import SenseRegistry
-from tests.fakes import FakeClock, FakeRuntime, FakeSense, FakeSimilarity, ts
+from tests.fakes import (
+    FakeClock,
+    FakeConversationSource,
+    FakeRuntime,
+    FakeSense,
+    FakeSimilarity,
+    ts,
+)
 
 
 class TestLifecycle(unittest.TestCase):
@@ -41,34 +48,41 @@ class TestLifecycle(unittest.TestCase):
         self.prompts.mkdir(parents=True)
         for name in ("think.md", "execute.md", "ask.md", "report.md"):
             (self.prompts / name).write_text(
-                f"PROMPT {name} {{RUN_ID}} {{INBOX_PATH}} {{ID}} {{CONTENT}} {{ITEMS}} {{LEDGER_PATH}} {{RECENT_CHAT}} {{PERCEPTS}}",
+                f"PROMPT {name} {{{{OWNER_NAME}}}} {{{{AGENT_NAME}}}} {{{{CHANNEL}}}} {{{{OWNER_ID}}}} "
+                f"{{{{RUN_ID}}}} {{{{INBOX_PATH}}}} {{{{ID}}}} {{{{CONTENT}}}} {{{{ITEMS}}}} {{{{LEDGER_PATH}}}} {{{{RECENT_CHAT}}}} {{{{PERCEPTS}}}}",
                 encoding="utf-8",
             )
         self.inbox_dir = root / "data/inbox"
         self.results_dir = root / "data/results"
         self.reports_dir = root / "data/reports"
-        self.bank_path = root / "workspace/memory/想法银行.md"
-        self.archive_dir = root / "workspace/memory"
+        self.bank_path = root / "workspace/thought-bank.md"
+        self.archive_dir = root / "workspace"
 
         self.clock = FakeClock(ts(10, 0, day=12))
         self.store = SqliteStore(root / "data/mind.db")
         self.percept_repo = SqlitePerceptAdapter(self.store)
         self.events = EventBus()
         self.runtime = FakeRuntime()
+        self.conversation = FakeConversationSource(last_active_ms=0, transcript="Owner: Good morning")
+        self.identity = PromptIdentity(
+            owner_name="Alice",
+            agent_name="Atlas",
+            owner_id="owner_01",
+            channel="webhook",
+        )
         self.projector = MarkdownBankProjector(self.bank_path, self.archive_dir)
         self.registry = SenseRegistry()
-        self.registry.register(FakeSense("recent_chat", SenseKind.INTERNAL, "Leng: 早安"))
+        self.registry.register(FakeSense("recent_chat", SenseKind.INTERNAL, "Alice: 早安"))
         self.registry.register(FakeSense("bilibili", SenseKind.EXTERNAL, "B站刷到「DeepSeek」", cooldown_min=90))
         self.registry.register(FakeSense("broken", SenseKind.EXTERNAL, raise_err="timeout"))
 
-        self.last_active = 0
         self.perception = PerceptionService(
             clock=self.clock,
             registry=self.registry,
             percepts=self.percept_repo,
             states=self.store,
             events=self.events,
-            get_last_owner_active_ms=lambda: self.last_active,
+            conversation=self.conversation,
             external_sample_prob=1.0,
             max_external_per_pulse=2,
         )
@@ -90,13 +104,16 @@ class TestLifecycle(unittest.TestCase):
             runtime=self.runtime,
             projector=self.projector,
             perception=self.perception,
+            conversation=self.conversation,
             rhythm_policy=rhythm_pol,
             filter_pipeline=filter_pipe,
             events=self.events,
             prompt_path=self.prompts / "think.md",
             inbox_dir=self.inbox_dir,
             ttl_hours=DEFAULT_TTL_HOURS,
-            get_last_owner_active_ms=lambda: self.last_active,
+            identity=self.identity,
+            bank_path=self.bank_path,
+            mind_bin=root / "bin/mind",
         )
         self.dispatch = DispatchService(
             clock=self.clock,
@@ -104,13 +121,14 @@ class TestLifecycle(unittest.TestCase):
             states=self.store,
             runtime=self.runtime,
             projector=self.projector,
+            conversation=self.conversation,
             dispatch_policy=dispatch_pol,
             events=self.events,
             prompt_path=self.prompts / "execute.md",
             results_dir=self.results_dir,
-            owner_id="ou_owner",
             mind_bin=root / "bin/mind",
-            get_last_owner_active_ms=lambda: self.last_active,
+            identity=self.identity,
+            bank_path=self.bank_path,
             record_execution_fn=self.store.record_execution,
         )
         self.approval = ApprovalService(
@@ -121,10 +139,11 @@ class TestLifecycle(unittest.TestCase):
             projector=self.projector,
             events=self.events,
             prompt_path=self.prompts / "ask.md",
-            owner_id="ou_owner",
             mind_bin=root / "bin/mind",
             ttl_hours=DEFAULT_TTL_HOURS,
             exec_window=TimeWindow("09:00", "23:30"),
+            identity=self.identity,
+            bank_path=self.bank_path,
         )
         self.maintenance = MaintenanceService(
             clock=self.clock,
@@ -144,8 +163,8 @@ class TestLifecycle(unittest.TestCase):
             prompt_path=self.prompts / "report.md",
             reports_dir=self.reports_dir,
             bank_path=self.bank_path,
-            owner_id="ou_owner",
             mind_bin=root / "bin/mind",
+            identity=self.identity,
         )
         self.coord = TickCoordinator(
             clock=self.clock,
@@ -372,3 +391,34 @@ class TestLifecycle(unittest.TestCase):
         res2 = self.coord.tick(now_ms=self.clock.now_ms() + 60_000)
         self.assertNotIn("ledger", res2["schedules"])
         self.assertNotIn("report", res2["schedules"])
+
+    def test_identity_prompt_placeholders_and_cleanup_delegation(self) -> None:
+        self.ideation.maybe_pulse(now_ms=self.clock.now_ms(), force=True)
+        _, prompt, _ = self.runtime.think_calls[0]
+        self.assertIn("Alice Atlas webhook owner_01", prompt)
+
+        res = self.maintenance.cleanup(now_ms=self.clock.now_ms())
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(self.runtime.cleanup_calls), 1)
+        self.assertEqual(len(res["removed"]), 1)
+
+    def test_failed_cleanup_retains_retry_eligibility(self) -> None:
+        from unittest import mock
+
+        self.clock = FakeClock(ts(3, 12, day=12))
+        self.coord.clock = self.clock
+        self.maintenance.clock = self.clock
+
+        with mock.patch.object(
+            self.runtime,
+            "maintenance_cleanup",
+            return_value={"ok": False, "error": "timeout", "removed": []},
+        ):
+            r1 = self.coord.tick(now_ms=self.clock.now_ms())
+        self.assertFalse(r1["schedules"]["cleanup"]["ok"])
+
+        # Subsequent tick in the same cleanup window must retry because last_cleanup_day was not marked
+        self.clock.advance(60_000)
+        r2 = self.coord.tick(now_ms=self.clock.now_ms())
+        self.assertTrue(r2["schedules"]["cleanup"]["ok"])
+        self.assertEqual(self.store.get_json("schedule_runs", {}).get("last_cleanup_day"), "2026-12-12")

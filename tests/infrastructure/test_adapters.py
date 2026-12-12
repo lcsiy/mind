@@ -10,7 +10,13 @@ from pathlib import Path
 from unittest import mock
 
 from mind.domain.models import Level, SenseContext, Thought, ThoughtStatus
-from mind.infrastructure.openclaw.session_reader import OpenClawSessionReader
+from mind.infrastructure.adapters.openclaw.cli_client import CliResult, resolve_openclaw_binary
+from mind.infrastructure.adapters.openclaw.notifier import OpenClawNotifier
+from mind.infrastructure.adapters.openclaw.runtime import OpenClawAgentRuntime
+from mind.infrastructure.adapters.openclaw.session_reader import (
+    OpenClawSessionReader,
+    _decompress_zstd,
+)
 from mind.infrastructure.persistence.sqlite_store import SqliteStore
 from mind.infrastructure.senses.bilibili import BilibiliSense
 from mind.infrastructure.senses.command_sense import CommandSense
@@ -130,13 +136,25 @@ class TestAdapters(unittest.TestCase):
             conn.commit()
             conn.close()
 
-            reader = OpenClawSessionReader(db_path, mkey, "ou_test")
+            reader = OpenClawSessionReader(
+                db_path,
+                mkey,
+                "ou_test",
+                owner_name="Alice",
+                agent_name="Bot",
+            )
             self.assertEqual(reader.get_main_session_model(), "acp-antigravity/gemini-4-hydrogen")
             self.assertEqual(reader.get_last_owner_active_ms(), 1797000000000)
             chat = reader.format_recent_chat(1797000060000)
+            self.assertIn("Alice", chat)
+            self.assertIn("Bot: 抱抱你", chat)
             self.assertIn("今天有点累", chat)
-            self.assertIn("抱抱你", chat)
+            self.assertNotIn("Leng", chat)
             self.assertNotIn("备份完成", chat)
+
+            # Empty owner_id must not falsely match arbitrary senderId
+            anon_reader = OpenClawSessionReader(db_path, mkey, "")
+            self.assertFalse(anon_reader._is_owner_user_msg({"role": "user", "__openclaw": {"senderId": "ou_other"}}))
 
     def test_bilibili_sense_parses_search_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -171,8 +189,6 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual([p.summary for p in percepts], ["热点A", "热点B"])
 
     def test_resolve_openclaw_binary_falls_back_to_older_valid_version(self) -> None:
-        from mind.infrastructure.openclaw.cli_client import resolve_openclaw_binary
-
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
             v_old = home / "openclaw/.openclaw/tools/node-v24.0.0"
@@ -202,7 +218,6 @@ class TestAdapters(unittest.TestCase):
 
     def test_decompress_zstd_raises_when_no_backend(self) -> None:
         import builtins
-        from mind.infrastructure.openclaw.session_reader import _decompress_zstd
 
         real_import = builtins.__import__
 
@@ -214,3 +229,54 @@ class TestAdapters(unittest.TestCase):
         with mock.patch.object(builtins, "__import__", side_effect=fake_import):
             with self.assertRaises(RuntimeError):
                 _decompress_zstd(b"dummy")
+
+    def test_openclaw_notifier_and_runtime(self) -> None:
+        cli = mock.Mock()
+        cli.send_message.return_value = CliResult(
+            ok=True,
+            returncode=0,
+            stdout='{"payload": {"messageId": "om_999"}}',
+            stderr="",
+            data={"payload": {"messageId": "om_999"}},
+        )
+        notifier = OpenClawNotifier(cli, channel="slack", target="U123")
+        res = notifier.send("hello", dry_run=False)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.channel, "slack")
+        self.assertEqual(res.message_id, "om_999")
+        cli.send_message.assert_called_once_with(
+            channel="slack",
+            target="U123",
+            message="hello",
+            dry_run=False,
+        )
+
+        # Validation when channel or target is empty
+        bad = OpenClawNotifier(cli, channel="", target="U123").send("hi")
+        self.assertFalse(bad.ok)
+
+        sessions = mock.Mock()
+        sessions.get_main_session_model.return_value = "acp-antigravity/gemini-4-hydrogen"
+        cli.cron_add.return_value = CliResult(ok=True, returncode=0, stdout="{}", stderr="", data={})
+        cli.cron_list.return_value = [
+            {"id": "j1", "name": "mind-run-think-1", "enabled": True, "createdAtMs": 1000},
+            {"id": "j2", "name": "other-job", "enabled": False, "createdAtMs": 1000},
+        ]
+        cli.cron_rm.return_value = CliResult(ok=True, returncode=0, stdout="", stderr="", data={})
+        cli.sessions_delete.return_value = CliResult(ok=True, returncode=0, stdout="{}", stderr="", data={})
+
+        rt = OpenClawAgentRuntime(
+            cli,
+            sessions,
+            think_session_key="agent:main:mind-think",
+            ask_session_key="agent:main:mind-ask",
+        )
+        self.assertEqual(rt.preferred_model(), "acp-antigravity/gemini-4-hydrogen")
+        self.assertTrue(rt.dispatch_think("r1", "prompt", "acp-antigravity/gemini-4-hydrogen"))
+        self.assertEqual(cli.cron_add.call_args.kwargs["session"], "session:agent:main:mind-think")
+        self.assertEqual(cli.cron_add.call_args.kwargs["tools"], "*")
+
+        cleaned = rt.maintenance_cleanup(stale_age_ms=3600_000, now_ms=10_000_000)
+        self.assertEqual(len(cleaned["removed"]), 1)
+        self.assertEqual(cleaned["removed"][0]["id"], "j1")
+        self.assertEqual(len(cleaned["reset_sessions"]), 2)

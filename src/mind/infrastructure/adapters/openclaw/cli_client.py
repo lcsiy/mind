@@ -155,16 +155,17 @@ class OpenClawCliClient:
     def sessions_delete(self, session_key: str) -> CliResult:
         return self.run("sessions", "delete", session_key, "--yes", "--json")
 
-    def send_feishu(
+    def send_message(
         self,
         *,
+        channel: str,
         target: str,
         message: str,
         dry_run: bool = False,
     ) -> CliResult:
         cmd = [
             "message", "send",
-            "--channel", "feishu",
+            "--channel", channel,
             "--target", target,
             "--message", message,
             "--json",

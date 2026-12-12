@@ -1,14 +1,14 @@
-"""Internal sense: recent main DM conversation transcript."""
+"""Internal sense: recent conversation transcript via ConversationSource port."""
 from __future__ import annotations
 
 from mind.domain.models import Percept, SenseContext, SenseKind, make_percept_id
-from mind.infrastructure.openclaw.session_reader import OpenClawSessionReader
+from mind.domain.ports import ConversationSource
 
 
 class RecentChatSense:
     def __init__(
         self,
-        reader: OpenClawSessionReader,
+        source: ConversationSource,
         *,
         enabled: bool = True,
         max_interactive: int = 16,
@@ -16,7 +16,7 @@ class RecentChatSense:
         max_chars: int = 5000,
         ttl_hours: int = 12,
     ) -> None:
-        self._reader = reader
+        self._source = source
         self._enabled = enabled
         self.max_interactive = max_interactive
         self.max_proactive = max_proactive
@@ -44,7 +44,7 @@ class RecentChatSense:
         return 0
 
     def perceive(self, ctx: SenseContext) -> list[Percept]:
-        formatted = self._reader.format_recent_chat(
+        formatted = self._source.format_recent_chat(
             now_ms=ctx.now_ms,
             max_interactive=self.max_interactive,
             max_proactive=self.max_proactive,

@@ -1,0 +1,138 @@
+# Mind 通用配置示例（宿主无关独立模式）
+# 使用方法：
+#   cp config/mind.example.toml config/mind.toml
+# 或通过环境变量指定：
+#   MIND_HOME   - Mind 根目录（默认为仓库根目录）
+#   MIND_CONFIG - 自定义配置文件路径
+
+[mind]
+owner_name = "Owner"
+agent_name = "Assistant"
+owner_id = ""
+channel = "direct_message"
+timezone_offset_hours = 8
+prompts_dir = "config/prompts"
+# 相对路径默认相对于 MIND_HOME；memory_dir 默认相对于 workspace_dir
+workspace_dir = "."
+memory_dir = "memory"
+bank_path = "data/thought-bank.md"
+archive_dir = "data/archive"
+bank_title = "Thought Bank"
+archive_prefix = "thought-bank-archive"
+
+[runtime]
+# 内置可选："noop"（独立演示/测试）| "command"（对接任意 CLI 宿主）| "openclaw"
+adapter = "noop"
+
+# 若对接任意自建宿主 CLI，可切换为 adapter = "command"：
+# [runtime.command]
+# model = "default"
+# timeout_sec = 300
+# default_cmd = ["your-agent-cli", "run", "--kind", "{kind}", "--id", "{id}"]
+# cleanup_cmd = ["your-agent-cli", "cleanup", "--max-age-ms", "{stale_age_ms}"]
+
+[notifier]
+# 内置可选："stdout" | "command" | "openclaw"
+adapter = "stdout"
+
+# [notifier.command]
+# channel = "webhook"
+# target = "owner"
+# command = ["your-notify-cli", "--to", "{owner_id}", "--channel", "{channel}"]
+
+[conversation]
+# 内置可选："none" | "jsonl" | "openclaw"
+adapter = "none"
+
+# [conversation.jsonl]
+# path = "data/chat.jsonl"
+
+[rhythm]
+window_start = "09:00"
+window_end = "23:00"
+gap_min = 30
+gap_jitter_min = 10
+trigger_prob = 0.70
+owner_cooldown_min = 10
+retry_min = 5
+# 0 表示不设日上限，由活跃窗口 + 间隔 + 概率自然限速
+max_pulses_per_day = 0
+
+[filters]
+forget_prob_l1 = 0.20
+resonance_threshold = 0.88
+resonance_done_days = 7
+l0_max_age_min = 15
+
+[filters.ttl_hours]
+L0 = 24
+L1 = 336
+L2 = 720
+L3 = 720
+
+[dispatch]
+window_start = "09:00"
+window_end = "23:30"
+l0_gap_min = 10
+l0_owner_cooldown_min = 10
+task_gap_min = 45
+lease_min = 30
+max_attempts = 2
+recent_dedupe_days = 3
+max_active_pending = 200
+
+[ask]
+batch_size = 3
+min_interval_min = 10
+
+[schedule]
+compact_time = "03:05"
+cleanup_time = "03:10"
+ledger_time = "21:30"
+report_time = "21:35"
+morning_sweep_hours = 24
+stale_job_hours = 6
+
+[similarity]
+use_embeddings = true
+ollama_url = "http://localhost:11434/api/embeddings"
+model = "qwen3-embedding:0.6b"
+timeout_sec = 2.0
+
+[perception]
+# 仅在即将触发思考脉冲时才进行外部世界轻量感知，避免高频空跑外部工具
+external_sample_prob = 0.50
+max_external_per_pulse = 1
+percept_ttl_hours = 12
+
+[senses.recent_chat]
+enabled = true
+max_interactive = 16
+max_proactive = 5
+max_chars = 5000
+
+[senses.memory_glimpse]
+enabled = true
+max_chars = 1500
+
+# 可选外感官示例 1：B 站轻量检索（仅在填写 call_script 时注册）
+# [senses.bilibili]
+# enabled = true
+# weight = 1.0
+# cooldown_min = 90
+# timeout_sec = 25
+# max_items = 3
+# call_script = "/path/to/bili-scroll/call.py"
+# config_path = "/path/to/bili-scroll/config.json"
+# keywords = []
+
+# 可选外感官示例 2：零代码接入任意命令感官
+# [[senses.commands]]
+# name = "weather"
+# enabled = true
+# weight = 0.5
+# cooldown_min = 180
+# timeout_sec = 10
+# max_items = 2
+# command = ["python3", "/path/to/weather.py"]
+# format = "lines" # "lines" 或 "json"

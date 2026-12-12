@@ -41,7 +41,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--dry-run", action="store_true")
 
     sub.add_parser("compact", help="Archive resolved thoughts and prune old vectors")
-    sub.add_parser("cleanup", help="Remove stale cron jobs and reset named sessions")
+    sub.add_parser("cleanup", help="Run host runtime maintenance cleanup")
 
     ms = sub.add_parser("morning-sweep", help="Drop stale unactioned thoughts")
     ms.add_argument("--hours", type=int, default=24)
@@ -71,7 +71,7 @@ def _build_parser() -> argparse.ArgumentParser:
     di = sub.add_parser("direction", help="Set owner direction hint (empty to clear)")
     di.add_argument("text", nargs="*")
 
-    sd = sub.add_parser("send", help="Send Feishu DM to owner via OpenClaw CLI")
+    sd = sub.add_parser("send", help="Send a message to the owner via the configured notifier")
     grp = sd.add_mutually_exclusive_group(required=True)
     grp.add_argument("--message", "-m", default=None)
     grp.add_argument("--file", "-f", default=None)
@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     c = build_container(args.config)
     now = c.clock.now_ms()
-    tz_h = c.config.openclaw.timezone_offset_hours
+    tz_h = c.config.mind.timezone_offset_hours
 
     try:
         if args.cmd == "tick":
@@ -238,16 +238,14 @@ def main(argv: list[str] | None = None) -> int:
             msg = msg.strip()
             if not msg:
                 raise ValueError("empty message")
-            res = c.cli.send_feishu(
-                target=c.config.openclaw.owner_id,
-                message=msg,
-                dry_run=args.dry_run,
-            )
+            res = c.notifier.send(msg, dry_run=args.dry_run)
             out = {
                 "ok": res.ok,
-                "returncode": res.returncode,
-                "result": res.data,
-                "stderr": res.stderr.strip() if not res.ok else "",
+                "channel": res.channel,
+                "message_id": res.message_id,
+                "dry_run": res.dry_run,
+                "detail": res.detail,
+                "error": res.error,
             }
         else:
             raise ValueError(f"unknown command: {args.cmd}")

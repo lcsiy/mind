@@ -1,10 +1,11 @@
 """Hexagonal Architecture Ports (Protocol interfaces)."""
 from __future__ import annotations
 
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 
 from mind.domain.models import (
     ControlState,
+    DeliveryResult,
     DispatchState,
     FilterDecision,
     Percept,
@@ -82,14 +83,27 @@ class Sense(Protocol):
 
 
 class AgentRuntime(Protocol):
-    def main_session_model(self) -> str | None: ...
-    def sync_managed_models(self, model: str) -> bool: ...
+    def preferred_model(self) -> str | None: ...
     def dispatch_think(self, run_id: str, prompt: str, model: str | None) -> bool: ...
     def dispatch_exec(self, thought_id: str, prompt: str, model: str | None) -> bool: ...
     def dispatch_ask(self, run_id: str, prompt: str, model: str | None) -> bool: ...
     def dispatch_report(self, day: str, prompt: str, model: str | None) -> bool: ...
-    def cleanup_stale_jobs(self, prefixes: tuple[str, ...], max_age_ms: int, now_ms: int) -> list[dict]: ...
-    def reset_sessions(self, session_keys: tuple[str, ...]) -> list[dict]: ...
+    def maintenance_cleanup(self, stale_age_ms: int, now_ms: int) -> dict[str, Any]: ...
+
+
+class Notifier(Protocol):
+    def send(self, message: str, *, dry_run: bool = False) -> DeliveryResult: ...
+
+
+class ConversationSource(Protocol):
+    def get_last_owner_active_ms(self) -> int: ...
+    def format_recent_chat(
+        self,
+        now_ms: int,
+        max_interactive: int = 16,
+        max_proactive: int = 5,
+        max_total_chars: int = 5000,
+    ) -> str: ...
 
 
 class BankViewProjector(Protocol):

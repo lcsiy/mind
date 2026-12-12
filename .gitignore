@@ -1,4 +1,6 @@
 data/
+config/mind.toml
+config/prompts.local/
 __pycache__/
 *.py[cod]
 .pytest_cache/

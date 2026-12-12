@@ -1,4 +1,4 @@
-"""TOML configuration loader with sensible defaults and path derivation."""
+"""Host-agnostic TOML configuration loader with safe standalone defaults."""
 from __future__ import annotations
 
 import os
@@ -11,21 +11,25 @@ from mind.domain.models import Level
 
 
 @dataclass(frozen=True)
-class OpenClawSettings:
-    owner_id: str = "ou_dc0eee3ce13eee71a9cb8534a25d0337"
-    main_session_key: str = "agent:main:feishu:direct:ou_dc0eee3ce13eee71a9cb8534a25d0337"
-    think_session_key: str = "agent:main:mind-think"
-    ask_session_key: str = "agent:main:mind-ask"
-    session_db: Path = Path.home() / ".openclaw/agents/main/agent/openclaw-agent.sqlite"
-    workspace_dir: Path = Path.home() / ".openclaw/workspace"
-    bank_path: Path = Path.home() / ".openclaw/workspace/memory/想法银行.md"
-    archive_dir: Path = Path.home() / ".openclaw/workspace/memory"
-    think_timeout_sec: int = 900
-    exec_timeout_sec: int = 600
-    ask_timeout_sec: int = 300
-    report_timeout_sec: int = 600
-    job_delay: str = "30s"
+class MindSettings:
+    owner_name: str = "Owner"
+    agent_name: str = "Assistant"
+    owner_id: str = ""
+    channel: str = "direct_message"
     timezone_offset_hours: int = 8
+    prompts_dir: Path = Path("config/prompts")
+    workspace_dir: Path = Path(".")
+    memory_dir: Path = Path("memory")
+    bank_path: Path = Path("data/thought-bank.md")
+    archive_dir: Path = Path("data/archive")
+    bank_title: str = "Thought Bank"
+    archive_prefix: str = "thought-bank-archive"
+
+
+@dataclass(frozen=True)
+class AdapterSection:
+    adapter: str
+    options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -112,7 +116,10 @@ class MindConfig:
     reports_dir: Path
     logs_dir: Path
     lock_path: Path
-    openclaw: OpenClawSettings
+    mind: MindSettings
+    runtime: AdapterSection
+    notifier: AdapterSection
+    conversation: AdapterSection
     rhythm: RhythmSettings
     filters: FilterSettings
     dispatch: DispatchSettings
@@ -127,10 +134,30 @@ def _expand(p: str | Path) -> Path:
     return Path(os.path.expanduser(str(p)))
 
 
+def _resolve_path(val: str | Path, base: Path) -> Path:
+    p = _expand(val)
+    return p if p.is_absolute() else (base / p).resolve()
+
+
+def _parse_adapter_section(section_raw: Any, default_adapter: str) -> AdapterSection:
+    if not isinstance(section_raw, dict):
+        return AdapterSection(adapter=default_adapter, options={})
+    adapter = str(section_raw.get("adapter") or default_adapter).strip() or default_adapter
+    options: dict[str, Any] = {}
+    for k, v in section_raw.items():
+        if k == "adapter" or isinstance(v, dict):
+            continue
+        options[k] = v
+    nested = section_raw.get(adapter)
+    if isinstance(nested, dict):
+        options.update(nested)
+    return AdapterSection(adapter=adapter, options=options)
+
+
 def default_home() -> Path:
     env = os.environ.get("MIND_HOME")
     if env:
-        return _expand(env)
+        return _expand(env).resolve()
     # src/mind/infrastructure/config.py -> repo root is 3 parents up
     return Path(__file__).resolve().parents[3]
 
@@ -138,31 +165,40 @@ def default_home() -> Path:
 def load_config(config_path: Path | str | None = None) -> MindConfig:
     home = default_home()
     cfg_file = (
-        _expand(config_path)
+        _resolve_path(config_path, home)
         if config_path is not None
-        else _expand(os.environ.get("MIND_CONFIG", home / "config" / "mind.toml"))
+        else _resolve_path(os.environ.get("MIND_CONFIG", home / "config" / "mind.toml"), home)
     )
     raw: dict[str, Any] = {}
-    if cfg_file.exists():
+    if cfg_file.is_file():
         raw = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
 
-    oc = raw.get("openclaw", {})
-    openclaw = OpenClawSettings(
-        owner_id=str(oc.get("owner_id", OpenClawSettings.owner_id)),
-        main_session_key=str(oc.get("main_session_key", OpenClawSettings.main_session_key)),
-        think_session_key=str(oc.get("think_session_key", OpenClawSettings.think_session_key)),
-        ask_session_key=str(oc.get("ask_session_key", OpenClawSettings.ask_session_key)),
-        session_db=_expand(oc.get("session_db", OpenClawSettings.session_db)),
-        workspace_dir=_expand(oc.get("workspace_dir", OpenClawSettings.workspace_dir)),
-        bank_path=_expand(oc.get("bank_path", OpenClawSettings.bank_path)),
-        archive_dir=_expand(oc.get("archive_dir", OpenClawSettings.archive_dir)),
-        think_timeout_sec=int(oc.get("think_timeout_sec", 900)),
-        exec_timeout_sec=int(oc.get("exec_timeout_sec", 600)),
-        ask_timeout_sec=int(oc.get("ask_timeout_sec", 300)),
-        report_timeout_sec=int(oc.get("report_timeout_sec", 600)),
-        job_delay=str(oc.get("job_delay", "30s")),
-        timezone_offset_hours=int(oc.get("timezone_offset_hours", 8)),
+    ms = raw.get("mind", {}) if isinstance(raw.get("mind"), dict) else {}
+    data_dir = _resolve_path(ms.get("data_dir", home / "data"), home)
+    workspace_dir = _resolve_path(ms.get("workspace_dir", home), home)
+    memory_dir = _resolve_path(ms.get("memory_dir", workspace_dir / "memory"), workspace_dir)
+    prompts_dir = _resolve_path(ms.get("prompts_dir", home / "config" / "prompts"), home)
+    bank_path = _resolve_path(ms.get("bank_path", data_dir / "thought-bank.md"), home)
+    archive_dir = _resolve_path(ms.get("archive_dir", data_dir / "archive"), home)
+
+    mind = MindSettings(
+        owner_name=str(ms.get("owner_name", MindSettings.owner_name)),
+        agent_name=str(ms.get("agent_name", MindSettings.agent_name)),
+        owner_id=str(ms.get("owner_id", MindSettings.owner_id)),
+        channel=str(ms.get("channel", MindSettings.channel)),
+        timezone_offset_hours=int(ms.get("timezone_offset_hours", 8)),
+        prompts_dir=prompts_dir,
+        workspace_dir=workspace_dir,
+        memory_dir=memory_dir,
+        bank_path=bank_path,
+        archive_dir=archive_dir,
+        bank_title=str(ms.get("bank_title", MindSettings.bank_title)),
+        archive_prefix=str(ms.get("archive_prefix", MindSettings.archive_prefix)),
     )
+
+    runtime = _parse_adapter_section(raw.get("runtime"), "noop")
+    notifier = _parse_adapter_section(raw.get("notifier"), "stdout")
+    conversation = _parse_adapter_section(raw.get("conversation"), "none")
 
     rh = raw.get("rhythm", {})
     rhythm = RhythmSettings(
@@ -236,11 +272,10 @@ def load_config(config_path: Path | str | None = None) -> MindConfig:
         percept_ttl_hours=int(pc.get("percept_ttl_hours", 12)),
     )
 
-    data_dir = home / "data"
     return MindConfig(
         home=home,
         config_path=cfg_file,
-        prompts_dir=home / "config" / "prompts",
+        prompts_dir=prompts_dir,
         data_dir=data_dir,
         db_path=data_dir / "mind.db",
         inbox_dir=data_dir / "inbox",
@@ -248,7 +283,10 @@ def load_config(config_path: Path | str | None = None) -> MindConfig:
         reports_dir=data_dir / "reports",
         logs_dir=data_dir / "logs",
         lock_path=data_dir / "tick.lock",
-        openclaw=openclaw,
+        mind=mind,
+        runtime=runtime,
+        notifier=notifier,
+        conversation=conversation,
         rhythm=rhythm,
         filters=filters,
         dispatch=dispatch,

@@ -4,7 +4,14 @@ from __future__ import annotations
 from datetime import datetime
 from difflib import SequenceMatcher
 
-from mind.domain.models import Percept, SenseContext, SenseKind, make_percept_id, normalize_text
+from mind.domain.models import (
+    DeliveryResult,
+    Percept,
+    SenseContext,
+    SenseKind,
+    make_percept_id,
+    normalize_text,
+)
 from mind.domain.policies.time_window import make_tz
 
 
@@ -48,21 +55,17 @@ class FakeSimilarity:
 
 
 class FakeRuntime:
-    def __init__(self, model: str | None = "acp-antigravity/gemini-4-hydrogen") -> None:
+    def __init__(self, model: str | None = "test-model/default") -> None:
         self.model = model
         self.think_calls: list[tuple[str, str, str | None]] = []
         self.exec_calls: list[tuple[str, str, str | None]] = []
         self.ask_calls: list[tuple[str, str, str | None]] = []
         self.report_calls: list[tuple[str, str, str | None]] = []
-        self.cleaned: list[tuple[tuple[str, ...], int, int]] = []
-        self.reset: list[tuple[str, ...]] = []
+        self.cleanup_calls: list[tuple[int, int]] = []
         self.fail_next = False
 
-    def main_session_model(self) -> str | None:
+    def preferred_model(self) -> str | None:
         return self.model
-
-    def sync_managed_models(self, model: str) -> bool:
-        return True
 
     def dispatch_think(self, run_id: str, prompt: str, model: str | None) -> bool:
         if self.fail_next:
@@ -92,15 +95,48 @@ class FakeRuntime:
         self.report_calls.append((day, prompt, model))
         return True
 
-    def cleanup_stale_jobs(
-        self, prefixes: tuple[str, ...], max_age_ms: int, now_ms: int
-    ) -> list[dict]:
-        self.cleaned.append((prefixes, max_age_ms, now_ms))
-        return [{"id": "old-job-1", "name": "mind-run-think-1", "ok": True}]
+    def maintenance_cleanup(self, stale_age_ms: int, now_ms: int) -> dict:
+        self.cleanup_calls.append((stale_age_ms, now_ms))
+        return {
+            "removed": [{"id": "old-job-1", "name": "mind-run-think-1", "ok": True}],
+            "reset_sessions": [],
+        }
 
-    def reset_sessions(self, session_keys: tuple[str, ...]) -> list[dict]:
-        self.reset.append(session_keys)
-        return [{"key": k, "ok": True, "rc": 0} for k in session_keys]
+
+class FakeNotifier:
+    def __init__(self, channel: str = "fake", *, ok: bool = True) -> None:
+        self.channel = channel
+        self.ok = ok
+        self.sent: list[tuple[str, bool]] = []
+
+    def send(self, message: str, *, dry_run: bool = False) -> DeliveryResult:
+        self.sent.append((message, dry_run))
+        return DeliveryResult(
+            ok=self.ok,
+            channel=self.channel,
+            message_id="msg-1" if self.ok and not dry_run else None,
+            detail={"message": message},
+            error="" if self.ok else "delivery failed",
+            dry_run=dry_run,
+        )
+
+
+class FakeConversationSource:
+    def __init__(self, last_active_ms: int = 0, transcript: str = "（暂无近期对话记录）") -> None:
+        self.last_active_ms = last_active_ms
+        self.transcript = transcript
+
+    def get_last_owner_active_ms(self) -> int:
+        return self.last_active_ms
+
+    def format_recent_chat(
+        self,
+        now_ms: int,
+        max_interactive: int = 16,
+        max_proactive: int = 5,
+        max_total_chars: int = 5000,
+    ) -> str:
+        return self.transcript
 
 
 class FakeSense:

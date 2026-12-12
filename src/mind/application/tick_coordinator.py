@@ -117,8 +117,9 @@ class TickCoordinator:
             ok, res = run_guarded("cleanup", lambda: self.maintenance.cleanup(now_ms=now))
             if ok:
                 out["cleanup"] = res
-                sched["last_cleanup_day"] = today
-                dirty = True
+                if not isinstance(res, dict) or res.get("ok", True):
+                    sched["last_cleanup_day"] = today
+                    dirty = True
 
         rhythm = self.states.load_rhythm(today)
         if self.pulse_window.contains(now) and rhythm.last_sweep_day != today:
