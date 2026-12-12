@@ -1,0 +1,204 @@
+"""Chain-of-Responsibility filtering pipeline for cheap thoughts."""
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+
+from mind.domain.models import FilterDecision, Level, Thought, ThoughtStatus
+from mind.domain.ports import SimilarityEngine, ThoughtFilter, ThoughtRepository
+from mind.domain.state_machine import transition
+
+DEFAULT_TTL_HOURS: dict[Level, int] = {
+    Level.L0: 24,
+    Level.L1: 14 * 24,
+    Level.L2: 30 * 24,
+    Level.L3: 30 * 24,
+}
+
+
+def ttl_ms(level: Level, ttl_hours: dict[Level, int] | None = None) -> int:
+    hours = (ttl_hours or DEFAULT_TTL_HOURS).get(level, 14 * 24)
+    return int(hours * 3600 * 1000)
+
+
+class RedlineFilter:
+    """L3 thoughts never execute autonomously."""
+
+    def evaluate(
+        self,
+        thought: Thought,
+        candidates: list[Thought],
+        now_ms: int,
+    ) -> FilterDecision | None:
+        if thought.level == Level.L3:
+            return FilterDecision(
+                target_status=ThoughtStatus.DROPPED,
+                reason="L3 永不自主执行",
+                stop=True,
+            )
+        return None
+
+
+class ApprovalGateFilter:
+    """Unapproved L2 thoughts enter AWAITING for explicit owner confirmation."""
+
+    def evaluate(
+        self,
+        thought: Thought,
+        candidates: list[Thought],
+        now_ms: int,
+    ) -> FilterDecision | None:
+        if thought.level == Level.L2 and not thought.approved:
+            return FilterDecision(
+                target_status=ThoughtStatus.AWAITING,
+                reason="L2 待批准",
+                stop=True,
+            )
+        return None
+
+
+class ResonanceFilter:
+    """Deduplicates semantically similar thoughts and boosts canonical seen_count."""
+
+    def __init__(
+        self,
+        similarity: SimilarityEngine,
+        threshold: float = 0.88,
+        repo: ThoughtRepository | None = None,
+    ) -> None:
+        self.similarity = similarity
+        self.threshold = threshold
+        self.repo = repo
+        self._mem_vecs: dict[str, list[float]] = {}
+
+    def _get_vec(self, thought: Thought, now_ms: int) -> list[float] | None:
+        if thought.id in self._mem_vecs:
+            return self._mem_vecs[thought.id]
+        if self.repo is not None:
+            vec = self.repo.get_embedding(thought.id)
+            if vec:
+                self._mem_vecs[thought.id] = vec
+                return vec
+        vec = self.similarity.embed(thought.content)
+        if vec:
+            self._mem_vecs[thought.id] = vec
+            if self.repo is not None:
+                self.repo.save_embedding(thought.id, self.similarity.model_name, vec, now_ms)
+        return vec
+
+    def evaluate(
+        self,
+        thought: Thought,
+        candidates: list[Thought],
+        now_ms: int,
+    ) -> FilterDecision | None:
+        vec = self._get_vec(thought, now_ms)
+        best: Thought | None = None
+        best_score = 0.0
+        for cand in candidates:
+            if cand.id == thought.id:
+                continue
+            cvec = self._get_vec(cand, now_ms)
+            sc = self.similarity.score(thought.content, cand.content, vec, cvec)
+            if sc > best_score:
+                best_score = sc
+                best = cand
+        if best is not None and best_score >= self.threshold:
+            return FilterDecision(
+                target_status=ThoughtStatus.DUPLICATE,
+                reason=f"共振 → {best.id}",
+                canonical_id=best.id,
+                stop=True,
+            )
+        return None
+
+
+class ForgettingFilter:
+    """Deterministic probabilistic forgetting for L1 thoughts (L0 never forgotten)."""
+
+    def __init__(self, forget_prob_l1: float = 0.20) -> None:
+        self.forget_prob_l1 = forget_prob_l1
+
+    def evaluate(
+        self,
+        thought: Thought,
+        candidates: list[Thought],
+        now_ms: int,
+    ) -> FilterDecision | None:
+        if thought.level != Level.L1:
+            return None
+        if self.forget_prob_l1 <= 0:
+            return None
+        rng = random.Random(thought.id)
+        if rng.random() < self.forget_prob_l1:
+            return FilterDecision(
+                target_status=ThoughtStatus.DROPPED,
+                reason="一闪而过",
+                stop=True,
+            )
+        return None
+
+
+class FilterPipeline:
+    """Applies registered filters in order and returns mutated canonicals if resonated."""
+
+    def __init__(self, filters: list[ThoughtFilter]) -> None:
+        self.filters = list(filters)
+
+    def apply(
+        self,
+        thought: Thought,
+        candidates: list[Thought],
+        now_ms: int,
+    ) -> tuple[FilterDecision | None, Thought | None]:
+        for flt in self.filters:
+            decision = flt.evaluate(thought, candidates, now_ms)
+            if decision is None:
+                continue
+            transition(thought, decision.target_status, now_ms, decision.reason)
+            touched_canonical: Thought | None = None
+            if decision.canonical_id:
+                thought.canonical_id = decision.canonical_id
+                for cand in candidates:
+                    if cand.id == decision.canonical_id:
+                        cand.seen_count += 1
+                        cand.last_seen_at = now_ms
+                        cand.updated_at = now_ms
+                        touched_canonical = cand
+                        break
+            if decision.stop:
+                return decision, touched_canonical
+        return None, None
+
+
+@dataclass(frozen=True)
+class ExpiryConfig:
+    l0_max_age_min: int = 15
+
+
+def evaluate_expiry(thoughts: list[Thought], now_ms: int, cfg: ExpiryConfig) -> list[Thought]:
+    """Expire stale L0 thoughts and TTL-expired PENDING/AWAITING thoughts."""
+    changed: list[Thought] = []
+    l0_cutoff = cfg.l0_max_age_min * 60_000
+    for t in thoughts:
+        if t.archived:
+            continue
+        if (
+            t.status == ThoughtStatus.PENDING
+            and t.level == Level.L0
+            and l0_cutoff > 0
+            and now_ms - t.created_at > l0_cutoff
+        ):
+            if transition(
+                t,
+                ThoughtStatus.EXPIRED,
+                now_ms,
+                f"L0 超时未发（>{cfg.l0_max_age_min}min）",
+            ):
+                changed.append(t)
+            continue
+        if t.status in (ThoughtStatus.PENDING, ThoughtStatus.AWAITING):
+            if t.expires_at > 0 and now_ms > t.expires_at:
+                if transition(t, ThoughtStatus.EXPIRED, now_ms, "超过 TTL"):
+                    changed.append(t)
+    return changed

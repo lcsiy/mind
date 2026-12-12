@@ -1,0 +1,269 @@
+"""Application services and TickCoordinator integration tests."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from mind.application.approval_service import ApprovalService
+from mind.application.dispatch_service import DispatchService
+from mind.application.ideation_service import IdeationService
+from mind.application.maintenance_service import MaintenanceService
+from mind.application.perception_service import PerceptionService
+from mind.application.report_service import ReportService
+from mind.application.tick_coordinator import TickCoordinator
+from mind.domain.events import EventBus
+from mind.domain.models import Level, SenseKind, ThoughtStatus
+from mind.domain.policies.dispatch import DispatchConfig, DispatchPolicy
+from mind.domain.policies.filters import (
+    ApprovalGateFilter,
+    FilterPipeline,
+    ForgettingFilter,
+    RedlineFilter,
+    ResonanceFilter,
+    DEFAULT_TTL_HOURS,
+)
+from mind.domain.policies.rhythm import RhythmConfig, RhythmPolicy
+from mind.domain.policies.scoring import DefaultScoringStrategy
+from mind.domain.policies.time_window import TimeWindow
+from mind.infrastructure.persistence.markdown_bank import MarkdownBankProjector
+from mind.infrastructure.persistence.sqlite_store import SqlitePerceptAdapter, SqliteStore
+from mind.infrastructure.senses.registry import SenseRegistry
+from tests.fakes import FakeClock, FakeRuntime, FakeSense, FakeSimilarity, ts
+
+
+class TestLifecycle(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.prompts = root / "prompts"
+        self.prompts.mkdir(parents=True)
+        for name in ("think.md", "execute.md", "ask.md", "report.md"):
+            (self.prompts / name).write_text(
+                f"PROMPT {name} {{RUN_ID}} {{INBOX_PATH}} {{ID}} {{CONTENT}} {{ITEMS}} {{LEDGER_PATH}} {{RECENT_CHAT}} {{PERCEPTS}}",
+                encoding="utf-8",
+            )
+        self.inbox_dir = root / "data/inbox"
+        self.results_dir = root / "data/results"
+        self.reports_dir = root / "data/reports"
+        self.bank_path = root / "workspace/memory/想法银行.md"
+        self.archive_dir = root / "workspace/memory"
+
+        self.clock = FakeClock(ts(10, 0, day=12))
+        self.store = SqliteStore(root / "data/mind.db")
+        self.percept_repo = SqlitePerceptAdapter(self.store)
+        self.events = EventBus()
+        self.runtime = FakeRuntime()
+        self.projector = MarkdownBankProjector(self.bank_path, self.archive_dir)
+        self.registry = SenseRegistry()
+        self.registry.register(FakeSense("recent_chat", SenseKind.INTERNAL, "Leng: 早安"))
+        self.registry.register(FakeSense("bilibili", SenseKind.EXTERNAL, "B站刷到「DeepSeek」", cooldown_min=90))
+        self.registry.register(FakeSense("broken", SenseKind.EXTERNAL, raise_err="timeout"))
+
+        self.last_active = 0
+        self.perception = PerceptionService(
+            clock=self.clock,
+            registry=self.registry,
+            percepts=self.percept_repo,
+            states=self.store,
+            events=self.events,
+            get_last_owner_active_ms=lambda: self.last_active,
+            external_sample_prob=1.0,
+            max_external_per_pulse=2,
+        )
+        rhythm_pol = RhythmPolicy(RhythmConfig(trigger_prob=1.0))
+        filter_pipe = FilterPipeline([
+            RedlineFilter(),
+            ApprovalGateFilter(),
+            ResonanceFilter(FakeSimilarity(), threshold=0.88, repo=self.store),
+            ForgettingFilter(forget_prob_l1=0.0),
+        ])
+        scoring = DefaultScoringStrategy(DEFAULT_TTL_HOURS)
+        dispatch_pol = DispatchPolicy(DispatchConfig(), scoring=scoring)
+
+        self.ideation = IdeationService(
+            clock=self.clock,
+            thoughts=self.store,
+            percepts=self.percept_repo,
+            states=self.store,
+            runtime=self.runtime,
+            projector=self.projector,
+            perception=self.perception,
+            rhythm_policy=rhythm_pol,
+            filter_pipeline=filter_pipe,
+            events=self.events,
+            prompt_path=self.prompts / "think.md",
+            inbox_dir=self.inbox_dir,
+            ttl_hours=DEFAULT_TTL_HOURS,
+            get_last_owner_active_ms=lambda: self.last_active,
+        )
+        self.dispatch = DispatchService(
+            clock=self.clock,
+            thoughts=self.store,
+            states=self.store,
+            runtime=self.runtime,
+            projector=self.projector,
+            dispatch_policy=dispatch_pol,
+            events=self.events,
+            prompt_path=self.prompts / "execute.md",
+            results_dir=self.results_dir,
+            owner_id="ou_owner",
+            mind_bin=root / "bin/mind",
+            get_last_owner_active_ms=lambda: self.last_active,
+            record_execution_fn=self.store.record_execution,
+        )
+        self.approval = ApprovalService(
+            clock=self.clock,
+            thoughts=self.store,
+            states=self.store,
+            runtime=self.runtime,
+            projector=self.projector,
+            events=self.events,
+            prompt_path=self.prompts / "ask.md",
+            owner_id="ou_owner",
+            mind_bin=root / "bin/mind",
+            ttl_hours=DEFAULT_TTL_HOURS,
+            exec_window=TimeWindow("09:00", "23:30"),
+        )
+        self.maintenance = MaintenanceService(
+            clock=self.clock,
+            thoughts=self.store,
+            runtime=self.runtime,
+            projector=self.projector,
+            scoring=scoring,
+            events=self.events,
+        )
+        self.report = ReportService(
+            clock=self.clock,
+            thoughts=self.store,
+            percepts=self.percept_repo,
+            states=self.store,
+            runtime=self.runtime,
+            events=self.events,
+            prompt_path=self.prompts / "report.md",
+            reports_dir=self.reports_dir,
+            bank_path=self.bank_path,
+            owner_id="ou_owner",
+            mind_bin=root / "bin/mind",
+        )
+        self.coord = TickCoordinator(
+            clock=self.clock,
+            states=self.store,
+            ideation=self.ideation,
+            dispatch=self.dispatch,
+            approval=self.approval,
+            maintenance=self.maintenance,
+            report=self.report,
+            lock_path=root / "data/tick.lock",
+            pulse_window=TimeWindow("09:00", "23:00"),
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_end_to_end_pulse_ingest_dispatch_reap_ask_compact(self) -> None:
+        # 1. Tick at 10:00 AM fires pulse + perceives world, and must NOT run 03:xx cleanup mid-day
+        t1 = self.coord.tick()
+        self.assertTrue(t1["pulse"]["fire"])
+        self.assertNotIn("cleanup", t1["schedules"])
+        self.assertNotIn("compact", t1["schedules"])
+        self.assertEqual(len(self.runtime.think_calls), 1)
+        run_id = t1["pulse"]["run_id"]
+        recent_ext = self.store.list_recent_percepts(self.clock.now_ms(), limit=10)
+        self.assertTrue(any(p.sense == "bilibili" for p in recent_ext))
+
+        # 2. Think turn writes inbox JSON (fenced markdown JSON, L0 + L1 + L2 + L3)
+        self.inbox_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "run_id": run_id,
+            "thoughts": [
+                {"level": "L0", "content": "早安呀，刚刚刷到一条有意思的视频", "source": "世界感知", "percept_ids": [recent_ext[0].id]},
+                {"level": "L1", "content": "整理十二月编年草稿", "source": "记忆"},
+                {"level": "L2", "content": "要不要把 B 站检索词加一个新方向", "source": "世界感知"},
+                {"level": "L3", "content": "删除全部历史归档", "source": "测试"},
+            ],
+        }
+        (self.inbox_dir / f"{run_id}.json").write_text(
+            "```json\n" + json.dumps(payload, ensure_ascii=False) + "\n```",
+            encoding="utf-8",
+        )
+
+        # 3. Next tick ingests inbox, dispatches L0, and asks for L2
+        self.clock.advance(60_000)
+        t2 = self.coord.tick()
+        self.assertEqual(t2["ingest"]["accepted"], 2)  # L0 + L1
+        self.assertEqual(t2["ingest"]["awaiting"], 1)  # L2
+        self.assertEqual(t2["ingest"]["dropped"], 1)   # L3
+        self.assertTrue(t2["dispatch"]["fire"])
+        self.assertEqual(t2["dispatch"]["level"], "L0")
+        self.assertTrue(t2["ask"]["fire"])
+        self.assertTrue(self.bank_path.is_file())
+        self.assertIn("整理十二月编年草稿", self.bank_path.read_text(encoding="utf-8"))
+
+        # 4. Execution writes result JSON -> tick reaps DONE -> dispatches L1
+        l0_id = t2["dispatch"]["thought_id"]
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        (self.results_dir / f"{l0_id}.json").write_text(
+            json.dumps({"outcome": "done", "summary": "sent", "message_id": "om_123"}),
+            encoding="utf-8",
+        )
+        self.clock.advance(60_000)
+        t3 = self.coord.tick()
+        self.assertEqual(t3["reap"]["completed"], 1)
+        self.assertEqual(self.store.get(l0_id).status, ThoughtStatus.DONE)
+        self.assertTrue(t3["dispatch"]["fire"])
+        self.assertEqual(t3["dispatch"]["level"], "L1")
+
+        # 5. Approve L2 and verify it moves to PENDING
+        l2_id = t2["ask"]["ids"][0]
+        app = self.approval.approve(l2_id, now_ms=self.clock.now_ms())
+        self.assertTrue(app["ok"])
+        self.assertEqual(self.store.get(l2_id).status, ThoughtStatus.PENDING)
+
+        # 6. Compact archives resolved thoughts (L0 DONE + L3 DROPPED)
+        comp = self.maintenance.compact(now_ms=self.clock.now_ms())
+        self.assertEqual(comp["archived"], 2)
+        self.assertTrue(Path(comp["archive"]).is_file())
+
+    def test_failed_twice_drops_and_lease_expires(self) -> None:
+        self.inbox_dir.mkdir(parents=True, exist_ok=True)
+        (self.inbox_dir / "r1.json").write_text(
+            json.dumps({"thoughts": [{"level": "L1", "content": "跑一次脚本", "source": "test"}]}),
+            encoding="utf-8",
+        )
+        self.ideation.ingest_inbox(now_ms=self.clock.now_ms())
+        d1 = self.dispatch.maybe_dispatch(now_ms=self.clock.now_ms())
+        tid = d1["thought_id"]
+
+        # Lease expires after 35 minutes -> back to PENDING
+        self.clock.advance(35 * 60_000)
+        r1 = self.dispatch.reap_results(now_ms=self.clock.now_ms())
+        self.assertEqual(r1["expired_leases"], 1)
+        self.assertEqual(self.store.get(tid).status, ThoughtStatus.PENDING)
+
+        # Second attempt fails via result file -> DROPPED
+        self.clock.advance(20 * 60_000)
+        d2 = self.dispatch.maybe_dispatch(now_ms=self.clock.now_ms())
+        self.assertTrue(d2["fire"])
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        (self.results_dir / f"{tid}.json").write_text(
+            json.dumps({"outcome": "failed", "summary": "err"}), encoding="utf-8"
+        )
+        self.dispatch.reap_results(now_ms=self.clock.now_ms())
+        self.assertEqual(self.store.get(tid).status, ThoughtStatus.DROPPED)
+
+    def test_paused_blocks_ask_and_report_and_daily_schedules_run_once(self) -> None:
+        # Advance to 21:36 on day 12 -> ledger + report should run once
+        self.clock = FakeClock(ts(21, 36, day=12))
+        self.coord.clock = self.clock
+        self.report.clock = self.clock
+        res1 = self.coord.tick(now_ms=self.clock.now_ms())
+        self.assertIn("ledger", res1["schedules"])
+        self.assertIn("report", res1["schedules"])
+        self.assertEqual(len(self.runtime.report_calls), 1)
+
+        # Second tick same day does not duplicate ledger/report
+        res2 = self.coord.tick(now_ms=self.clock.now_ms() + 60_000)
+        self.assertNotIn("ledger", res2["schedules"])
+        self.assertNotIn("report", res2["schedules"])

@@ -1,0 +1,286 @@
+"""Application service for result reaping, lease recovery, and execution dispatch."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from mind.domain.events import EventBus, LeaseExpired, ThoughtCompleted, ThoughtDispatched
+from mind.domain.models import ExecutionResult, Level, Outcome, ThoughtStatus, normalize_text
+from mind.domain.policies.dispatch import DispatchPolicy
+from mind.domain.policies.filters import ExpiryConfig, evaluate_expiry
+from mind.domain.policies.time_window import day_key
+from mind.domain.ports import AgentRuntime, BankViewProjector, Clock, StateRepository, ThoughtRepository
+from mind.domain.state_machine import transition
+
+_OUTCOME_RE = re.compile(r"^\s*(?:-\s*)?outcome:\s*(done|blocked|failed)\b", re.IGNORECASE)
+
+
+def parse_result_file(thought_id: str, path: Path) -> ExecutionResult | None:
+    try:
+        raw = path.read_text(encoding="utf-8")
+        mtime = int(path.stat().st_mtime * 1000)
+    except OSError:
+        return None
+    sig = f"{mtime}:{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]}"
+
+    if path.suffix == ".json":
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        out_str = str(data.get("outcome") or "").strip().lower()
+        if out_str not in ("done", "blocked", "failed"):
+            return None
+        artifacts = tuple(str(a) for a in (data.get("artifacts") or []) if str(a).strip())
+        msg_id = data.get("message_id")
+        return ExecutionResult(
+            thought_id=thought_id,
+            outcome=Outcome(out_str),
+            summary=str(data.get("summary") or ""),
+            artifacts=artifacts,
+            message_id=str(msg_id) if msg_id else None,
+            raw_path=str(path),
+            sig=sig,
+        )
+
+    # Markdown fallback
+    outcome: Outcome | None = None
+    for line in raw.splitlines():
+        m = _OUTCOME_RE.match(line)
+        if m:
+            outcome = Outcome(m.group(1).lower())
+            break
+    if outcome is None:
+        return None
+    return ExecutionResult(
+        thought_id=thought_id,
+        outcome=outcome,
+        summary="",
+        raw_path=str(path),
+        sig=sig,
+    )
+
+
+class DispatchService:
+    def __init__(
+        self,
+        *,
+        clock: Clock,
+        thoughts: ThoughtRepository,
+        states: StateRepository,
+        runtime: AgentRuntime,
+        projector: BankViewProjector,
+        dispatch_policy: DispatchPolicy,
+        events: EventBus,
+        prompt_path: Path,
+        results_dir: Path,
+        owner_id: str,
+        mind_bin: Path,
+        l0_max_age_min: int = 15,
+        tz_offset_hours: int = 8,
+        get_last_owner_active_ms=None,
+        record_execution_fn=None,
+    ) -> None:
+        self.clock = clock
+        self.thoughts = thoughts
+        self.states = states
+        self.runtime = runtime
+        self.projector = projector
+        self.dispatch_policy = dispatch_policy
+        self.events = events
+        self.prompt_path = Path(prompt_path)
+        self.results_dir = Path(results_dir)
+        self.owner_id = owner_id
+        self.mind_bin = Path(mind_bin)
+        self.expiry_cfg = ExpiryConfig(l0_max_age_min=l0_max_age_min)
+        self.tz_offset_hours = tz_offset_hours
+        self._get_last_owner_active_ms = get_last_owner_active_ms or (lambda: 0)
+        self._record_execution = record_execution_fn
+
+    def _find_result_file(self, thought_id: str) -> Path | None:
+        for ext in (".json", ".md"):
+            cand = self.results_dir / f"{thought_id}{ext}"
+            if cand.is_file():
+                return cand
+        return None
+
+    def reap_results(self, *, now_ms: int | None = None) -> dict[str, Any]:
+        now = now_ms if now_ms is not None else self.clock.now_ms()
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        active = self.thoughts.list_active()
+        changed: list[Any] = []
+        completed_count = 0
+        expired_leases = 0
+
+        for t in active:
+            rfile = self._find_result_file(t.id)
+            if rfile is not None:
+                parsed = parse_result_file(t.id, rfile)
+                if parsed and (t.result_attempt != t.attempts or t.result_sig != parsed.sig):
+                    t.result_path = parsed.raw_path
+                    t.result_sig = parsed.sig
+                    t.result_attempt = t.attempts
+                    if parsed.outcome == Outcome.DONE:
+                        transition(t, ThoughtStatus.DONE, now, "")
+                    elif parsed.outcome == Outcome.BLOCKED:
+                        transition(t, ThoughtStatus.AWAITING, now, "执行卡住，待处理")
+                    elif parsed.outcome == Outcome.FAILED:
+                        if t.attempts >= self.dispatch_policy.cfg.max_attempts:
+                            transition(t, ThoughtStatus.DROPPED, now, "执行失败两次")
+                        else:
+                            transition(t, ThoughtStatus.PENDING, now, "执行失败，待重试")
+                    changed.append(t)
+                    completed_count += 1
+                    if self._record_execution is not None:
+                        self._record_execution(
+                            t.id,
+                            t.attempts,
+                            parsed.outcome.value,
+                            parsed.summary,
+                            parsed.message_id,
+                            parsed.raw_path,
+                            now,
+                        )
+                    self.events.publish(
+                        ThoughtCompleted(
+                            ts=now,
+                            thought_id=t.id,
+                            outcome=parsed.outcome.value,
+                            status=t.status.value,
+                        )
+                    )
+                    continue
+
+            if t.status == ThoughtStatus.EXECUTING and t.lease_until > 0 and now > t.lease_until:
+                if t.attempts >= self.dispatch_policy.cfg.max_attempts:
+                    transition(t, ThoughtStatus.DROPPED, now, "执行失败两次（租约过期）")
+                else:
+                    transition(t, ThoughtStatus.PENDING, now, "租约过期，待重试")
+                changed.append(t)
+                expired_leases += 1
+                self.events.publish(
+                    LeaseExpired(
+                        ts=now,
+                        thought_id=t.id,
+                        attempts=t.attempts,
+                        new_status=t.status.value,
+                    )
+                )
+
+        expired = evaluate_expiry(active, now, self.expiry_cfg)
+        for t in expired:
+            if t not in changed:
+                changed.append(t)
+
+        if changed:
+            self.thoughts.save_many(changed)
+            self.projector.render_active(self.thoughts.list_active())
+
+        return {
+            "ok": True,
+            "completed": completed_count,
+            "expired_leases": expired_leases,
+            "expired_ttl": len(expired),
+        }
+
+    def maybe_dispatch(
+        self,
+        *,
+        now_ms: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        now = now_ms if now_ms is not None else self.clock.now_ms()
+        day = day_key(now, self.tz_offset_hours)
+        horizon_ms = self.dispatch_policy.cfg.recent_dedupe_days * 86_400_000
+        control = self.states.load_control()
+        dispatch_state = self.states.load_dispatch(day, horizon_ms, now)
+        active = self.thoughts.list_active()
+        last_active = int(self._get_last_owner_active_ms() or 0)
+
+        decision = self.dispatch_policy.select(
+            now_ms=now,
+            control=control,
+            dispatch_state=dispatch_state,
+            active_thoughts=active,
+            last_owner_active_ms=last_active,
+        )
+        if not decision.fire or decision.thought is None:
+            return {"fire": False, "reason": decision.reason}
+
+        pick = decision.thought
+        if not self.prompt_path.is_file():
+            return {"fire": False, "reason": "prompt_missing"}
+        template = self.prompt_path.read_text(encoding="utf-8").strip()
+        if not template:
+            return {"fire": False, "reason": "prompt_empty"}
+
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        result_path = self.results_dir / f"{pick.id}.json"
+        model = self.runtime.main_session_model()
+
+        if dry_run:
+            return {
+                "fire": True,
+                "dry_run": True,
+                "thought_id": pick.id,
+                "level": pick.level.value,
+                "model": model,
+            }
+
+        prompt = (
+            template.replace("{{ID}}", pick.id)
+            .replace("{{LEVEL}}", pick.level.value)
+            .replace("{{DATE}}", pick.date)
+            .replace("{{SOURCE}}", pick.source or "未知")
+            .replace("{{CONTENT}}", pick.content)
+            .replace("{{RESULT_PATH}}", str(result_path))
+            .replace("{{OWNER_ID}}", self.owner_id)
+            .replace("{{MIND_BIN}}", str(self.mind_bin))
+        )
+
+        if not self.runtime.dispatch_exec(pick.id, prompt, model):
+            return {"fire": False, "reason": "dispatch_failed"}
+
+        transition(pick, ThoughtStatus.EXECUTING, now, "执行中")
+        pick.attempts += 1
+        pick.lease_until = now + self.dispatch_policy.cfg.lease_min * 60_000
+        pick.last_attempt_at = now
+        self.thoughts.upsert(pick)
+
+        dispatch_state.exec_count += 1
+        if pick.level == Level.L0:
+            dispatch_state.l0_count += 1
+            dispatch_state.last_l0_at = now
+        else:
+            dispatch_state.task_count += 1
+            dispatch_state.last_task_at = now
+        dispatch_state.last_exec_at = now
+        dispatch_state.recent_executed.append({
+            "id": pick.id,
+            "text": normalize_text(pick.content),
+            "ts": now,
+        })
+        dispatch_state.updated_at = now
+        self.states.save_dispatch(dispatch_state)
+        self.projector.render_active(self.thoughts.list_active())
+
+        self.events.publish(
+            ThoughtDispatched(
+                ts=now,
+                thought_id=pick.id,
+                level=pick.level.value,
+                attempt=pick.attempts,
+            )
+        )
+        return {
+            "fire": True,
+            "thought_id": pick.id,
+            "level": pick.level.value,
+            "attempt": pick.attempts,
+            "model": model,
+        }

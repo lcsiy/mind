@@ -1,0 +1,115 @@
+"""Read-only Markdown bank & monthly archive projector."""
+from __future__ import annotations
+
+import os
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+from typing import Sequence
+
+from mind.domain.models import Thought, ThoughtStatus
+from mind.domain.policies.time_window import day_key
+
+STATUS_MARK: dict[ThoughtStatus, str] = {
+    ThoughtStatus.PENDING: " ",
+    ThoughtStatus.EXECUTING: " ",
+    ThoughtStatus.DONE: "x",
+    ThoughtStatus.AWAITING: "~",
+    ThoughtStatus.DROPPED: "-",
+    ThoughtStatus.EXPIRED: "-",
+    ThoughtStatus.DUPLICATE: "-",
+}
+
+
+def atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-mind-", dir=str(path.parent), text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _format_thought_line(t: Thought, include_outcome: bool = False, tz_offset: int = 8) -> str:
+    mark = STATUS_MARK.get(t.status, " ")
+    src = f"（来源：{t.source}）" if t.source else ""
+    body = t.content.replace("\n", " ")
+    line = f"- [{mark}] [{t.level.value}] {body}{src}  `#{t.id}`"
+    if include_outcome:
+        day = day_key(t.updated_at or t.created_at, tz_offset)
+        suffix = f" → {t.status.value} {day}"
+        if t.status_reason and t.status != ThoughtStatus.DONE:
+            suffix += f"（{t.status_reason}）"
+        line += suffix
+    elif t.status == ThoughtStatus.AWAITING and t.approved:
+        line += "（已批准，排队中）"
+    elif t.status == ThoughtStatus.EXECUTING:
+        line += "（执行中）"
+    elif t.seen_count > 1:
+        line += f"（共振 ×{t.seen_count}）"
+    return line
+
+
+class MarkdownBankProjector:
+    """Projects SQLite active/archived thoughts into human-readable Markdown files."""
+
+    def __init__(self, bank_path: Path, archive_dir: Path, tz_offset: int = 8) -> None:
+        self.bank_path = Path(bank_path)
+        self.archive_dir = Path(archive_dir)
+        self.tz_offset = tz_offset
+
+    def render_active(self, thoughts: Sequence[Thought]) -> None:
+        lines = [
+            "# 想法银行",
+            "",
+            "> 本文件由 Mind 根据本地 SQLite 账本自动同步渲染，仅供人眼查阅。",
+            "> 状态：`[ ]` 待定/执行中 / `[x]` 已完成 / `[~]` 待 Leng 决策 / `[-]` 丢弃或过期",
+            "> 分级：`[L0]` 即时消息 / `[L1]` 自动小事 / `[L2]` 需授权决策 / `[L3]` 永不自主",
+        ]
+        by_date: dict[str, list[Thought]] = defaultdict(list)
+        for t in thoughts:
+            if not t.archived:
+                by_date[t.date].append(t)
+
+        if not by_date:
+            lines.extend(["", "_当前暂无活跃想法。_"])
+        else:
+            for date in sorted(by_date):
+                lines.extend(["", f"## {date}"])
+                for t in sorted(by_date[date], key=lambda x: (x.created_at, x.id)):
+                    lines.append(_format_thought_line(t, include_outcome=False, tz_offset=self.tz_offset))
+
+        atomic_write(self.bank_path, "\n".join(lines).rstrip() + "\n")
+
+    def append_archive(self, thoughts: Sequence[Thought], now_ms: int) -> str | None:
+        if not thoughts:
+            return None
+        month = day_key(now_ms, self.tz_offset)[:7]
+        archive_path = self.archive_dir / f"想法银行-归档-{month}.md"
+        archive_path.parent.mkdir(parents=True, exist_ok=True)
+        is_new = not archive_path.exists()
+
+        by_date: dict[str, list[str]] = defaultdict(list)
+        for t in sorted(thoughts, key=lambda x: (x.date, x.created_at, x.id)):
+            by_date[t.date].append(
+                _format_thought_line(t, include_outcome=True, tz_offset=self.tz_offset)
+            )
+            if t.result_path:
+                by_date[t.date].append(f"  - result: {t.result_path}")
+
+        chunks: list[str] = []
+        if is_new:
+            chunks.append(f"# 想法银行归档 · {month}\n")
+        for date in sorted(by_date):
+            chunks.append(f"\n## {date}\n")
+            for ln in by_date[date]:
+                chunks.append(ln + "\n")
+
+        with open(archive_path, "a", encoding="utf-8") as f:
+            f.write("".join(chunks))
+        return str(archive_path)

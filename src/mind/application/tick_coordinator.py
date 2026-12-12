@@ -1,0 +1,153 @@
+"""Unified 60s tick coordinator driving all Mind lifecycle stages."""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+from mind.application.approval_service import ApprovalService
+from mind.application.dispatch_service import DispatchService
+from mind.application.ideation_service import IdeationService
+from mind.application.maintenance_service import MaintenanceService
+from mind.application.report_service import ReportService
+from mind.domain.policies.time_window import TimeWindow, day_key, time_reached
+from mind.domain.ports import Clock, StateRepository
+
+
+class TickCoordinator:
+    def __init__(
+        self,
+        *,
+        clock: Clock,
+        states: StateRepository,
+        ideation: IdeationService,
+        dispatch: DispatchService,
+        approval: ApprovalService,
+        maintenance: MaintenanceService,
+        report: ReportService,
+        lock_path: Path,
+        pulse_window: TimeWindow,
+        compact_time: str = "03:05",
+        cleanup_time: str = "03:10",
+        ledger_time: str = "21:30",
+        report_time: str = "21:35",
+        morning_sweep_hours: int = 24,
+        tz_offset_hours: int = 8,
+    ) -> None:
+        self.clock = clock
+        self.states = states
+        self.ideation = ideation
+        self.dispatch = dispatch
+        self.approval = approval
+        self.maintenance = maintenance
+        self.report = report
+        self.lock_path = Path(lock_path)
+        self.pulse_window = pulse_window
+        self.compact_time = compact_time
+        self.cleanup_time = cleanup_time
+        self.ledger_time = ledger_time
+        self.report_time = report_time
+        self.morning_sweep_hours = morning_sweep_hours
+        self.tz_offset_hours = tz_offset_hours
+
+    @contextlib.contextmanager
+    def _lock(self):
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        f = open(self.lock_path, "a+", encoding="utf-8")
+        deadline = time.time() + 10
+        while True:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() > deadline:
+                    f.close()
+                    raise RuntimeError("mind tick lock timeout")
+                time.sleep(0.1)
+        try:
+            f.seek(0)
+            f.truncate()
+            f.write(str(os.getpid()))
+            f.flush()
+            yield
+        finally:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            finally:
+                f.close()
+
+    def _run_daily_schedules(self, now: int) -> dict[str, Any]:
+        today = day_key(now, self.tz_offset_hours)
+        sched = self.states.get_json("schedule_runs", {})
+        out: dict[str, Any] = {}
+        dirty = False
+
+        maint_end = self.pulse_window.start
+        if (
+            TimeWindow(self.compact_time, maint_end, self.tz_offset_hours).contains(now)
+            and sched.get("last_compact_day") != today
+        ):
+            out["compact"] = self.maintenance.compact(now_ms=now)
+            sched["last_compact_day"] = today
+            dirty = True
+
+        if (
+            TimeWindow(self.cleanup_time, maint_end, self.tz_offset_hours).contains(now)
+            and sched.get("last_cleanup_day") != today
+        ):
+            out["cleanup"] = self.maintenance.cleanup(now_ms=now)
+            sched["last_cleanup_day"] = today
+            dirty = True
+
+        rhythm = self.states.load_rhythm(today)
+        if self.pulse_window.contains(now) and rhythm.last_sweep_day != today:
+            out["morning_sweep"] = self.maintenance.morning_sweep(
+                hours=self.morning_sweep_hours, now_ms=now
+            )
+            rhythm.last_sweep_day = today
+            self.states.save_rhythm(rhythm)
+
+        if (
+            time_reached(now, self.ledger_time, self.tz_offset_hours)
+            and sched.get("last_ledger_day") != today
+        ):
+            out["ledger"] = self.report.generate_ledger(now_ms=now)
+            sched["last_ledger_day"] = today
+            dirty = True
+
+        if (
+            time_reached(now, self.report_time, self.tz_offset_hours)
+            and sched.get("last_report_day") != today
+        ):
+            res = self.report.dispatch_report(now_ms=now)
+            out["report"] = res
+            if res.get("fire") or res.get("reason") == "paused":
+                sched["last_report_day"] = today
+                dirty = True
+
+        if dirty:
+            self.states.set_json("schedule_runs", sched, now_ms=now)
+        return out
+
+    def tick(self, *, now_ms: int | None = None) -> dict[str, Any]:
+        now = now_ms if now_ms is not None else self.clock.now_ms()
+        with self._lock():
+            schedules = self._run_daily_schedules(now)
+            reap = self.dispatch.reap_results(now_ms=now)
+            ingest = self.ideation.ingest_inbox(now_ms=now)
+            pulse = self.ideation.maybe_pulse(now_ms=now)
+            dispatch = self.dispatch.maybe_dispatch(now_ms=now)
+            ask = self.approval.maybe_ask(now_ms=now)
+            return {
+                "ok": True,
+                "ts": now,
+                "schedules": schedules,
+                "reap": reap,
+                "ingest": ingest,
+                "pulse": pulse,
+                "dispatch": dispatch,
+                "ask": ask,
+            }
