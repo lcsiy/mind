@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from mind.domain.events import EventBus, LeaseExpired, ThoughtCompleted, ThoughtDispatched
+from mind.domain.events import EventBus, LeaseExpired, ThoughtCompleted, ThoughtDispatched, ThoughtFiltered
 from mind.domain.models import (
     ExecutionResult,
     Level,
@@ -27,7 +27,7 @@ from mind.domain.ports import (
     StateRepository,
     ThoughtRepository,
 )
-from mind.domain.state_machine import transition
+from mind.domain.state_machine import RESOLVED_STATUSES, transition
 from mind.shared.templates import render_template
 
 _OUTCOME_RE = re.compile(r"^\s*(?:-\s*)?outcome:\s*(done|blocked|failed)\b", re.IGNORECASE)
@@ -103,7 +103,6 @@ class DispatchService:
         mind_bin: Path,
         identity: PromptIdentity = PromptIdentity(),
         bank_path: Path | None = None,
-        l0_max_age_min: int = 15,
         tz_offset_hours: int = 8,
         record_execution_fn=None,
     ) -> None:
@@ -120,7 +119,7 @@ class DispatchService:
         self.mind_bin = Path(mind_bin)
         self.identity = identity
         self.bank_path = Path(bank_path) if bank_path is not None else Path("thought-bank.md")
-        self.expiry_cfg = ExpiryConfig(l0_max_age_min=l0_max_age_min)
+        self.expiry_cfg = ExpiryConfig(dispatch_policy.cfg.l0_max_age_min, dispatch_policy.funnel)
         self.tz_offset_hours = tz_offset_hours
         self._record_execution = record_execution_fn
 
@@ -147,6 +146,8 @@ class DispatchService:
         expired_leases = 0
 
         for t in active:
+            if t.is_observation or t.status == ThoughtStatus.DORMANT or t.status in RESOLVED_STATUSES:
+                continue
             rfile = self._find_result_file(t)
             if rfile is not None:
                 parsed = parse_result_file(t.id, rfile)
@@ -213,6 +214,10 @@ class DispatchService:
 
         expired = evaluate_expiry(active, now, self.expiry_cfg)
         for t in expired:
+            self.events.publish(ThoughtFiltered(
+                ts=now, thought_id=t.id, level=t.level.value,
+                status=t.status.value, reason=t.status_reason,
+            ))
             if t not in changed:
                 changed.append(t)
 
@@ -248,17 +253,20 @@ class DispatchService:
             active_thoughts=active,
             last_owner_active_ms=last_active,
         )
+        details = (
+            {"funnel": self.dispatch_policy.snapshot(active, dispatch_state, now)}
+            if dry_run else {}
+        )
         if not decision.fire or decision.thought is None:
-            return {"fire": False, "reason": decision.reason}
+            return {"fire": False, "reason": decision.reason, **details}
 
         pick = decision.thought
         if not self.prompt_path.is_file():
-            return {"fire": False, "reason": "prompt_missing"}
+            return {"fire": False, "reason": "prompt_missing", **details}
         template = self.prompt_path.read_text(encoding="utf-8").strip()
         if not template:
-            return {"fire": False, "reason": "prompt_empty"}
+            return {"fire": False, "reason": "prompt_empty", **details}
 
-        self.results_dir.mkdir(parents=True, exist_ok=True)
         next_attempt = pick.attempts + 1
         result_path = self.results_dir / f"{pick.id}-a{next_attempt}.json"
         model = self.runtime.preferred_model()
@@ -267,11 +275,13 @@ class DispatchService:
             return {
                 "fire": True,
                 "dry_run": True,
+                **details,
                 "thought_id": pick.id,
                 "level": pick.level.value,
                 "model": model,
             }
 
+        self.results_dir.mkdir(parents=True, exist_ok=True)
         prompt = render_template(
             template,
             {
@@ -297,13 +307,14 @@ class DispatchService:
         pick.attempts += 1
         pick.lease_until = now + self.dispatch_policy.cfg.lease_min * 60_000
         pick.last_attempt_at = now
-        self.thoughts.upsert(pick)
 
         dispatch_state.exec_count += 1
         if pick.level == Level.L0:
             dispatch_state.l0_count += 1
             dispatch_state.last_l0_at = now
         else:
+            if pick.level == Level.L1:
+                dispatch_state.l1_count += 1
             dispatch_state.task_count += 1
             dispatch_state.last_task_at = now
         dispatch_state.last_exec_at = now
@@ -313,7 +324,7 @@ class DispatchService:
             "ts": now,
         })
         dispatch_state.updated_at = now
-        self.states.save_dispatch(dispatch_state)
+        self.states.save_dispatch(dispatch_state, thought=pick)
         self.projector.render_active(self.thoughts.list_active())
 
         self.events.publish(

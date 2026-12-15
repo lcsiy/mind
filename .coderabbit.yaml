@@ -1,0 +1,21 @@
+language: zh-CN
+reviews:
+  profile: assertive
+  auto_review:
+    enabled: false
+  path_filters:
+    - "!**/.env*"
+    - "!data/**"
+    - "!config/mind.toml"
+    - "!config/prompts.local/**"
+    - "!**/*.pem"
+    - "!**/*.key"
+    - "!**/*.db*"
+    - "!**/*.sqlite*"
+    - "!**/*.log"
+    - "!**/node_modules/**"
+    - "!**/dist/**"
+    - "!**/coverage/**"
+  path_instructions:
+    - path: "**/*"
+      instructions: "核对需求、正确性、边界情况、兼容性、隐私、性能、测试覆盖和文档。优先报告有具体触发条件和影响的可复现问题。遵循本项目约定。"

@@ -17,6 +17,7 @@ from mind.domain.models import (
     SenseKind,
     Thought,
     ThoughtStatus,
+    valid_embedding,
 )
 from mind.domain.policies.time_window import make_tz
 
@@ -225,6 +226,10 @@ class SqliteStore:
     def save_many(self, thoughts: Sequence[Thought]) -> None:
         if not thoughts:
             return
+        with self._connect() as conn:
+            self._write_thoughts(conn, thoughts)
+
+    def _write_thoughts(self, conn: sqlite3.Connection, thoughts: Sequence[Thought]) -> None:
         sql = """
         INSERT INTO thoughts (
             id, date, level, content, source, status,
@@ -263,8 +268,7 @@ class SqliteStore:
             percept_ids=excluded.percept_ids,
             feedback_json=excluded.feedback_json
         """
-        with self._connect() as conn:
-            conn.executemany(sql, [self._thought_params(t) for t in thoughts])
+        conn.executemany(sql, [self._thought_params(t) for t in thoughts])
 
     def list_active(self) -> list[Thought]:
         with self._connect() as conn:
@@ -292,7 +296,7 @@ class SqliteStore:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM thoughts WHERE "
-                "(archived = 0 AND status IN ('pending', 'executing')) "
+                "(archived = 0 AND status IN ('pending', 'executing', 'observing', 'dormant')) "
                 "OR (status = 'done' AND done_at IS NOT NULL AND done_at >= ?)",
                 (done_since_ms,),
             ).fetchall()
@@ -335,7 +339,7 @@ class SqliteStore:
                 return None
             try:
                 vec = json.loads(row["vector_json"])
-                return vec if isinstance(vec, list) else None
+                return vec if valid_embedding(vec) else None
             except json.JSONDecodeError:
                 return None
 
@@ -447,11 +451,21 @@ class SqliteStore:
 
     def set_json(self, key: str, value: dict, now_ms: int = 0) -> None:
         with self._connect() as conn:
-            conn.execute(
-                "INSERT INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-                (key, json.dumps(value, ensure_ascii=False), now_ms),
-            )
+            self._write_json(conn, key, value, now_ms)
+
+    @staticmethod
+    def _write_json(conn: sqlite3.Connection, key: str, value: dict, now_ms: int) -> None:
+        conn.execute(
+            "INSERT INTO kv_state (key, value_json, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+            (key, json.dumps(value, ensure_ascii=False), now_ms),
+        )
+
+    def commit_inbox(self, thoughts: Sequence[Thought], marker: dict, now_ms: int) -> None:
+        with self._connect() as conn:
+            if thoughts:
+                self._write_thoughts(conn, thoughts)
+            self._write_json(conn, "processed_inbox", marker, now_ms)
 
     def load_control(self) -> ControlState:
         d = self.get_json("control")
@@ -532,6 +546,8 @@ class SqliteStore:
             exec_count=int(d.get("exec_count") or 0),
             l0_count=int(d.get("l0_count") or 0),
             task_count=int(d.get("task_count") or 0),
+            # Old daily counters did not distinguish L1 from approved L2.
+            l1_count=int(d.get("l1_count", d.get("task_count")) or 0),
             last_l0_at=int(d.get("last_l0_at") or 0),
             last_task_at=int(d.get("last_task_at") or 0),
             last_exec_at=int(d.get("last_exec_at") or 0),
@@ -539,22 +555,11 @@ class SqliteStore:
             updated_at=int(d.get("updated_at") or now_ms),
         )
 
-    def save_dispatch(self, state: DispatchState) -> None:
-        self.set_json(
-            "dispatch",
-            {
-                "day": state.day,
-                "exec_count": state.exec_count,
-                "l0_count": state.l0_count,
-                "task_count": state.task_count,
-                "last_l0_at": state.last_l0_at,
-                "last_task_at": state.last_task_at,
-                "last_exec_at": state.last_exec_at,
-                "recent_executed": state.recent_executed,
-                "updated_at": state.updated_at,
-            },
-            now_ms=state.updated_at,
-        )
+    def save_dispatch(self, state: DispatchState, *, thought: Thought | None = None) -> None:
+        with self._connect() as conn:
+            if thought is not None:
+                self._write_thoughts(conn, [thought])
+            self._write_json(conn, "dispatch", vars(state), state.updated_at)
 
 
 class SqlitePerceptAdapter:

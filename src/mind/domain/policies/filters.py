@@ -5,6 +5,8 @@ import random
 from dataclasses import dataclass
 
 from mind.domain.models import FilterDecision, Level, Thought, ThoughtStatus
+from mind.domain.policies.funnel import DEFAULT_FUNNEL, FunnelPolicy
+from mind.domain.policies.intent import ActionScope
 from mind.domain.ports import SimilarityEngine, ThoughtFilter, ThoughtRepository
 from mind.domain.state_machine import transition
 
@@ -95,15 +97,30 @@ class ResonanceFilter:
         vec = self._get_vec(thought, now_ms)
         best: Thought | None = None
         best_score = 0.0
+        scope = (
+            ActionScope.extract(thought)
+            if thought.level == Level.L1 and not thought.is_observation else None
+        )
         for cand in candidates:
-            if cand.id == thought.id:
+            if (
+                cand.id == thought.id
+                or cand.level != thought.level
+                or cand.is_observation != thought.is_observation
+            ):
                 continue
-            cvec = self._get_vec(cand, now_ms)
+            required = self.threshold
+            if scope is not None:
+                other = ActionScope.extract(cand)
+                if scope.conflicts(other):
+                    continue
+                if not scope.anchored(other):
+                    required = max(required, 0.90)
+            cvec = self._get_vec(cand, now_ms) if vec else None
             sc = self.similarity.score(thought.content, cand.content, vec, cvec)
-            if sc > best_score:
+            if sc >= required and sc > best_score:
                 best_score = sc
                 best = cand
-        if best is not None and best_score >= self.threshold:
+        if best is not None:
             return FilterDecision(
                 target_status=ThoughtStatus.DUPLICATE,
                 reason=f"共振 → {best.id}",
@@ -114,7 +131,7 @@ class ResonanceFilter:
 
 
 class ForgettingFilter:
-    """Deterministic probabilistic forgetting for L1 thoughts (L0 never forgotten)."""
+    """Leave a non-executable trace when a new L1 is randomly forgotten."""
 
     def __init__(self, forget_prob_l1: float = 0.20) -> None:
         self.forget_prob_l1 = forget_prob_l1
@@ -125,14 +142,14 @@ class ForgettingFilter:
         candidates: list[Thought],
         now_ms: int,
     ) -> FilterDecision | None:
-        if thought.level != Level.L1:
+        if thought.level != Level.L1 or thought.is_observation:
             return None
         if self.forget_prob_l1 <= 0:
             return None
         rng = random.Random(thought.id)
         if rng.random() < self.forget_prob_l1:
             return FilterDecision(
-                target_status=ThoughtStatus.DROPPED,
+                target_status=ThoughtStatus.DORMANT,
                 reason="一闪而过",
                 stop=True,
             )
@@ -142,8 +159,9 @@ class ForgettingFilter:
 class FilterPipeline:
     """Applies registered filters in order and returns mutated canonicals if resonated."""
 
-    def __init__(self, filters: list[ThoughtFilter]) -> None:
+    def __init__(self, filters: list[ThoughtFilter], funnel: FunnelPolicy = DEFAULT_FUNNEL) -> None:
         self.filters = list(filters)
+        self.funnel = funnel
 
     def apply(
         self,
@@ -161,10 +179,8 @@ class FilterPipeline:
                 thought.canonical_id = decision.canonical_id
                 for cand in candidates:
                     if cand.id == decision.canonical_id:
-                        cand.seen_count += 1
-                        cand.last_seen_at = now_ms
-                        cand.updated_at = now_ms
-                        touched_canonical = cand
+                        if self.funnel.reinforce(cand, now_ms):
+                            touched_canonical = cand
                         break
             if decision.stop:
                 return decision, touched_canonical
@@ -174,10 +190,11 @@ class FilterPipeline:
 @dataclass(frozen=True)
 class ExpiryConfig:
     l0_max_age_min: int = 15
+    funnel: FunnelPolicy = DEFAULT_FUNNEL
 
 
 def evaluate_expiry(thoughts: list[Thought], now_ms: int, cfg: ExpiryConfig) -> list[Thought]:
-    """Expire stale L0 thoughts and TTL-expired PENDING/AWAITING thoughts."""
+    """Expire stale messages, idle interests, dormant traces and tasks past TTL."""
     changed: list[Thought] = []
     l0_cutoff = cfg.l0_max_age_min * 60_000
     for t in thoughts:
@@ -197,8 +214,20 @@ def evaluate_expiry(thoughts: list[Thought], now_ms: int, cfg: ExpiryConfig) -> 
             ):
                 changed.append(t)
             continue
-        if t.status in (ThoughtStatus.PENDING, ThoughtStatus.AWAITING):
-            if t.expires_at > 0 and now_ms > t.expires_at:
-                if transition(t, ThoughtStatus.EXPIRED, now_ms, "超过 TTL"):
-                    changed.append(t)
+        if t.status == ThoughtStatus.DORMANT and (
+            cfg.funnel.is_stale(t, now_ms) or 0 < t.expires_at <= now_ms
+        ):
+            transition(t, ThoughtStatus.EXPIRED, now_ms, "休眠到期")
+            changed.append(t)
+            continue
+        if cfg.funnel.is_stale(t, now_ms):
+            if transition(t, ThoughtStatus.EXPIRED, now_ms, "闲置过期"):
+                changed.append(t)
+            continue
+        if (
+            t.status in (ThoughtStatus.PENDING, ThoughtStatus.AWAITING, ThoughtStatus.OBSERVING)
+            and 0 < t.expires_at < now_ms
+            and transition(t, ThoughtStatus.EXPIRED, now_ms, "超过 TTL")
+        ):
+            changed.append(t)
     return changed

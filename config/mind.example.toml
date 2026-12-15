@@ -63,6 +63,11 @@ forget_prob_l1 = 0.20
 resonance_threshold = 0.88
 resonance_done_days = 7
 l0_max_age_min = 15
+# 普通 L1 首次派发需独立复现或正反馈。最低分设为 0 可取消分数门槛。
+l1_min_value = 0.5
+l1_half_life_hours = 6
+l1_idle_hours = 12
+resonance_gap_min = 15
 
 [filters.ttl_hours]
 L0 = 24
@@ -76,6 +81,8 @@ window_end = "23:30"
 l0_gap_min = 10
 l0_owner_cooldown_min = 10
 task_gap_min = 45
+# 按本地日期计数，含重试，不含 L0 和获批 L2。0 表示不限。
+max_l1_per_day = 4
 lease_min = 30
 max_attempts = 2
 recent_dedupe_days = 3
@@ -97,6 +104,8 @@ stale_job_hours = 6
 use_embeddings = true
 ollama_url = "http://localhost:11434/api/embeddings"
 model = "qwen3-embedding:0.6b"
+# 第一次调用允许模型加载。成功后改用常规超时。
+cold_start_timeout_sec = 10.0
 timeout_sec = 2.0
 
 [perception]
@@ -115,16 +124,15 @@ max_chars = 5000
 enabled = true
 max_chars = 1500
 
-# 可选外感官示例 1：B 站轻量检索（仅在填写 call_script 时注册）
+# 可选外感官示例 1：B 站混合感知（仅在填写 call_script 时注册）
 # [senses.bilibili]
 # enabled = true
 # weight = 1.0
 # cooldown_min = 90
 # timeout_sec = 25
-# max_items = 3
+# max_items = 2
 # call_script = "/path/to/bili-scroll/call.py"
-# config_path = "/path/to/bili-scroll/config.json"
-# keywords = []
+# use_mind_interests = true  # 需配合支持 sense 模式的 bili-scroll，导出短期公开主题
 
 # 可选外感官示例 2：零代码接入任意命令感官
 # [[senses.commands]]

@@ -1,4 +1,5 @@
 """External sense: lightweight Bilibili glance via bili-scroll MCP helper."""
+
 from __future__ import annotations
 
 import json
@@ -9,8 +10,6 @@ from pathlib import Path
 
 from mind.domain.models import Percept, SenseContext, SenseKind, make_percept_id
 
-DEFAULT_KEYWORDS = ("AI Agent", "开源大模型", "DeepSeek", "科技日常")
-
 
 class BilibiliSense:
     def __init__(
@@ -19,6 +18,7 @@ class BilibiliSense:
         call_script: Path | str,
         config_path: Path | str | None = None,
         keywords: list[str] | tuple[str, ...] = (),
+        use_mind_interests: bool = False,
         enabled: bool = True,
         weight: float = 1.0,
         cooldown_min: int = 90,
@@ -27,6 +27,7 @@ class BilibiliSense:
         ttl_hours: int = 12,
         rng: random.Random | None = None,
     ) -> None:
+        self.use_mind_interests = use_mind_interests
         self.call_script = Path(call_script)
         self.config_path = Path(config_path) if config_path else None
         self._configured_keywords = [k for k in keywords if str(k).strip()]
@@ -65,31 +66,39 @@ class BilibiliSense:
                 data = json.loads(self.config_path.read_text(encoding="utf-8"))
                 raw_kws = data.get("keywords") or []
                 kws = [str(k).strip() for k in raw_kws if str(k).strip()]
-            except (OSError, json.JSONDecodeError):
+            except OSError, json.JSONDecodeError:
                 pass
-        if not kws:
-            kws = list(DEFAULT_KEYWORDS)
-        return self._rng.choice(kws)
+        return self._rng.choice(kws) if kws else ""
 
     def perceive(self, ctx: SenseContext) -> list[Percept]:
         if not self.call_script.is_file():
             raise FileNotFoundError(f"bili call script not found: {self.call_script}")
-        keyword = self._pick_keyword()
-        args_json = json.dumps({"keyword": keyword, "num": self.max_items}, ensure_ascii=False)
+        keyword = "" if self.use_mind_interests else self._pick_keyword()
+        tool = "bili_search" if keyword else "bili_recommend"
+        args: dict[str, str | int] = (
+            {"keyword": keyword, "num": self.max_items} if keyword else {"ps": self.max_items}
+        )
+        if self.use_mind_interests:
+            args["mode"] = "sense"
+        args_json = json.dumps(args, ensure_ascii=False)
         proc = subprocess.run(
-            [sys.executable, str(self.call_script), "bili_search", args_json],
+            [sys.executable, str(self.call_script), tool, args_json],
             capture_output=True,
             text=True,
             timeout=self.timeout_sec,
         )
         if proc.returncode != 0:
-            raise RuntimeError((proc.stderr or proc.stdout or "bili_search failed").strip()[:300])
+            raise RuntimeError(f"{tool} failed")
 
         raw = (proc.stdout or "").strip()
         start = raw.find("{")
         if start < 0:
-            return []
+            raise ValueError(f"invalid response from {tool}")
         payload = json.loads(raw[start:])
+        if payload.get("ok") is False or (
+            self.use_mind_interests and payload.get("mode") != "sense"
+        ):
+            raise RuntimeError(f"{tool} discovery unavailable")
         videos = payload.get("videos") or []
         percepts: list[Percept] = []
         for vid in videos[: self.max_items]:
@@ -111,17 +120,21 @@ class BilibiliSense:
                 parts.append(bvid)
             if desc:
                 parts.append(f"简介:{desc}")
+            if self.use_mind_interests:
+                parts = ["仅观察，外部标题：" + " ".join(title.split())[:60], bvid]
             summary = " | ".join(parts)
+            source = str(vid.get("source") or ("search" if keyword else "recommend"))
             percepts.append(
                 Percept(
-                    id=make_percept_id(self.name, summary, ctx.now_ms),
+                    id=("ambient-" if self.use_mind_interests else "")
+                    + make_percept_id(self.name, summary, ctx.now_ms),
                     sense=self.name,
                     kind=self.kind,
                     summary=summary,
                     observed_at=ctx.now_ms,
-                    expires_at=ctx.now_ms + self.ttl_ms,
-                    tags=("bilibili", keyword),
-                    metadata={"keyword": keyword, "bvid": bvid, "author": author},
+                    expires_at=ctx.now_ms + (0 if self.use_mind_interests else self.ttl_ms),
+                    tags=("bilibili", keyword or source),
+                    metadata={"source": source, "keyword": keyword, "bvid": bvid, "author": author},
                 )
             )
         return percepts

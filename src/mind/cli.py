@@ -6,6 +6,7 @@ import json
 import sys
 from pathlib import Path
 
+from mind.application.ideation_service import daily_intake
 from mind.application.tick_coordinator import file_lock
 from mind.bootstrap import build_container
 from mind.domain.models import ThoughtStatus
@@ -83,11 +84,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    c = build_container(args.config)
-    now = c.clock.now_ms()
-    tz_h = c.config.mind.timezone_offset_hours
-
     try:
+        c = build_container(args.config)
+        now = c.clock.now_ms()
+        tz_h = c.config.mind.timezone_offset_hours
         if args.cmd == "tick":
             out = c.coordinator.tick(now_ms=now)
         elif args.cmd == "pulse":
@@ -157,6 +157,12 @@ def main(argv: list[str] | None = None) -> int:
                 "day": today,
                 "active": len(active),
                 "counts": counts,
+                "intake": daily_intake(c.store.get_json("processed_inbox"), today),
+                "funnel": c.dispatch.dispatch_policy.snapshot(active, dsp, now),
+                "similarity": (
+                    c.store.get_json("embedding_health", {"status": "unknown"})
+                    if c.config.similarity.use_embeddings else {"status": "disabled"}
+                ),
                 "oldest_pending": (
                     {"id": oldest.id, "date": oldest.date, "content": oldest.content[:60]}
                     if oldest
@@ -176,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
                 "dispatch": {
                     "exec_count": dsp.exec_count,
                     "l0_count": dsp.l0_count,
+                    "l1_count": dsp.l1_count,
                     "task_count": dsp.task_count,
                     "last_exec_at": dsp.last_exec_at,
                 },

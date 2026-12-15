@@ -11,7 +11,18 @@ RESOLVED_STATUSES: frozenset[ThoughtStatus] = frozenset({
 })
 
 ALLOWED_TRANSITIONS: dict[ThoughtStatus, frozenset[ThoughtStatus]] = {
+    ThoughtStatus.DORMANT: frozenset({
+        ThoughtStatus.PENDING,
+        ThoughtStatus.DROPPED,
+        ThoughtStatus.EXPIRED,
+    }),
+    ThoughtStatus.OBSERVING: frozenset({
+        ThoughtStatus.DUPLICATE,
+        ThoughtStatus.DROPPED,
+        ThoughtStatus.EXPIRED,
+    }),
     ThoughtStatus.PENDING: frozenset({
+        ThoughtStatus.DORMANT,
         ThoughtStatus.EXECUTING,
         ThoughtStatus.AWAITING,
         ThoughtStatus.DONE,

@@ -58,6 +58,12 @@ class SenseFailed(DomainEvent):
 
 
 @dataclass(frozen=True)
+class EmbeddingHealth(DomainEvent):
+    status: str
+    reason: str
+
+
+@dataclass(frozen=True)
 class ThoughtIngested(DomainEvent):
     run_id: str
     total: int
@@ -65,6 +71,15 @@ class ThoughtIngested(DomainEvent):
     duplicate: int
     dropped: int
     awaiting: int
+    observing: int = 0
+    forgotten: int = 0
+    awakened: int = 0
+
+
+@dataclass(frozen=True)
+class ThoughtAwakened(DomainEvent):
+    thought_id: str
+    run_id: str
 
 
 @dataclass(frozen=True)

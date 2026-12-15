@@ -42,3 +42,16 @@ adapter = "openclaw"
 session_db = "~/.openclaw/agents/main/agent/openclaw-agent.sqlite"
 main_session_key = "agent:main:feishu:direct:<your-owner-id>"
 owner_id = "<your-owner-id>"
+
+[filters]
+l1_min_value = 0.5
+l1_half_life_hours = 6
+l1_idle_hours = 12
+resonance_gap_min = 15
+
+[dispatch]
+max_l1_per_day = 4
+
+[similarity]
+cold_start_timeout_sec = 10.0
+timeout_sec = 2.0

@@ -10,6 +10,8 @@ from mind.domain.policies.time_window import day_key
 from mind.shared.fs import atomic_write
 
 STATUS_MARK: dict[ThoughtStatus, str] = {
+    ThoughtStatus.DORMANT: "z",
+    ThoughtStatus.OBSERVING: "?",
     ThoughtStatus.PENDING: " ",
     ThoughtStatus.EXECUTING: " ",
     ThoughtStatus.DONE: "x",
@@ -27,7 +29,8 @@ def _format_thought_line(t: Thought, include_outcome: bool = False, tz_offset: i
     mark = STATUS_MARK.get(t.status, " ")
     src = f"（来源：{t.source}）" if t.source else ""
     body = t.content.replace("\n", " ")
-    line = f"- [{mark}] [{t.level.value}] {body}{src}  `#{t.id}`"
+    label = "观察" if t.is_observation else t.level.value
+    line = f"- [{mark}] [{label}] {body}{src}  `#{t.id}`"
     if include_outcome:
         day = day_key(t.updated_at or t.created_at, tz_offset)
         suffix = f" → {t.status.value} {day}"
@@ -68,8 +71,8 @@ class MarkdownBankProjector:
             f"# {self.bank_title}",
             "",
             "> 本文件由 Mind 根据本地 SQLite 账本自动同步渲染，仅供人眼查阅。",
-            f"> 状态：`[ ]` 待定/执行中 / `[x]` 已完成 / `[~]` 待 {self.owner_name} 决策 / `[-]` 丢弃或过期",
-            "> 分级：`[L0]` 即时消息 / `[L1]` 自动小事 / `[L2]` 需授权决策 / `[L3]` 永不自主",
+            f"> 状态：`[?]` 仅观察 / `[z]` 休眠 / `[ ]` 候选或执行中 / `[x]` 已完成 / `[~]` 待 {self.owner_name} 决策 / `[-]` 丢弃或过期",
+            "> 分级：`[L0]` 即时消息 / `[L1]` 自主候选 / `[L2]` 需授权决策 / `[L3]` 永不自主",
         ]
         by_date: dict[str, list[Thought]] = defaultdict(list)
         for t in thoughts:

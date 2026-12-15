@@ -15,7 +15,7 @@ from mind.application.report_service import ReportService
 from mind.application.sense_registry import SenseRegistry
 from mind.application.tick_coordinator import TickCoordinator
 from mind.domain.events import EventBus
-from mind.domain.models import Level, PromptIdentity, SenseKind, ThoughtStatus
+from mind.domain.models import PromptIdentity, SenseKind, ThoughtStatus
 from mind.domain.policies.dispatch import DispatchConfig, DispatchPolicy
 from mind.domain.policies.filters import (
     ApprovalGateFilter,
@@ -154,6 +154,7 @@ class TestLifecycle(unittest.TestCase):
             events=self.events,
         )
         self.report = ReportService(
+            dispatch_policy=dispatch_pol,
             clock=self.clock,
             thoughts=self.store,
             percepts=self.percept_repo,
@@ -220,7 +221,10 @@ class TestLifecycle(unittest.TestCase):
         self.assertTrue(self.bank_path.is_file())
         self.assertIn("整理十二月编年草稿", self.bank_path.read_text(encoding="utf-8"))
 
-        # 4. Execution writes result JSON -> tick reaps DONE -> dispatches L1
+        # 4. Explicit interest qualifies the L1 when the L0 result is reaped.
+        task = self.store.list_by_status([ThoughtStatus.PENDING])[0]
+        self.assertFalse(self.dispatch.maybe_dispatch()["fire"])
+        self.approval.feedback(task.id, "up")
         l0_id = t2["dispatch"]["thought_id"]
         self.results_dir.mkdir(parents=True, exist_ok=True)
         (self.results_dir / f"{l0_id}.json").write_text(
@@ -230,7 +234,7 @@ class TestLifecycle(unittest.TestCase):
         self.clock.advance(60_000)
         t3 = self.coord.tick()
         self.assertEqual(t3["reap"]["completed"], 1)
-        self.assertEqual(self.store.get(l0_id).status, ThoughtStatus.DONE)
+        self.assertEqual(self.store.find_by_prefix(l0_id).status, ThoughtStatus.DONE)
         self.assertTrue(t3["dispatch"]["fire"])
         self.assertEqual(t3["dispatch"]["level"], "L1")
 
@@ -238,7 +242,7 @@ class TestLifecycle(unittest.TestCase):
         l2_id = t2["ask"]["ids"][0]
         app = self.approval.approve(l2_id, now_ms=self.clock.now_ms())
         self.assertTrue(app["ok"])
-        self.assertEqual(self.store.get(l2_id).status, ThoughtStatus.PENDING)
+        self.assertEqual(self.store.find_by_prefix(l2_id).status, ThoughtStatus.PENDING)
 
         # 6. Compact archives resolved thoughts (L0 DONE + L3 DROPPED)
         comp = self.maintenance.compact(now_ms=self.clock.now_ms())
@@ -252,6 +256,7 @@ class TestLifecycle(unittest.TestCase):
             encoding="utf-8",
         )
         self.ideation.ingest_inbox(now_ms=self.clock.now_ms())
+        self.approval.feedback(self.store.list_active()[0].id, "up")
         d1 = self.dispatch.maybe_dispatch(now_ms=self.clock.now_ms())
         tid = d1["thought_id"]
 
@@ -259,7 +264,7 @@ class TestLifecycle(unittest.TestCase):
         self.clock.advance(35 * 60_000)
         r1 = self.dispatch.reap_results(now_ms=self.clock.now_ms())
         self.assertEqual(r1["expired_leases"], 1)
-        self.assertEqual(self.store.get(tid).status, ThoughtStatus.PENDING)
+        self.assertEqual(self.store.find_by_prefix(tid).status, ThoughtStatus.PENDING)
 
         # Second attempt fails via attempt-scoped result file -> DROPPED
         self.clock.advance(20 * 60_000)
@@ -270,7 +275,7 @@ class TestLifecycle(unittest.TestCase):
             json.dumps({"outcome": "failed", "summary": "err"}), encoding="utf-8"
         )
         self.dispatch.reap_results(now_ms=self.clock.now_ms())
-        self.assertEqual(self.store.get(tid).status, ThoughtStatus.DROPPED)
+        self.assertEqual(self.store.find_by_prefix(tid).status, ThoughtStatus.DROPPED)
 
     def test_attempt1_result_does_not_drop_attempt2_and_malformed_results_ignored(self) -> None:
         self.inbox_dir.mkdir(parents=True, exist_ok=True)
@@ -279,6 +284,7 @@ class TestLifecycle(unittest.TestCase):
             encoding="utf-8",
         )
         self.ideation.ingest_inbox(now_ms=self.clock.now_ms())
+        self.approval.feedback(self.store.list_active()[0].id, "up")
         d1 = self.dispatch.maybe_dispatch(now_ms=self.clock.now_ms())
         tid = d1["thought_id"]
 
@@ -288,37 +294,41 @@ class TestLifecycle(unittest.TestCase):
             json.dumps({"outcome": "failed", "summary": "err1"}), encoding="utf-8"
         )
         self.dispatch.reap_results(now_ms=self.clock.now_ms())
-        self.assertEqual(self.store.get(tid).status, ThoughtStatus.PENDING)
+        self.assertEqual(self.store.find_by_prefix(tid).status, ThoughtStatus.PENDING)
 
         # Attempt 2 starts; reaping before a2 exists must NOT consume a1 again
         self.clock.advance(50 * 60_000)
         d2 = self.dispatch.maybe_dispatch(now_ms=self.clock.now_ms())
         self.assertTrue(d2["fire"])
         self.dispatch.reap_results(now_ms=self.clock.now_ms())
-        self.assertEqual(self.store.get(tid).status, ThoughtStatus.EXECUTING)
+        self.assertEqual(self.store.find_by_prefix(tid).status, ThoughtStatus.EXECUTING)
 
         # Invalid UTF-8 or non-list artifacts in a2 must be ignored gracefully
         (self.results_dir / f"{tid}-a2.json").write_bytes(b"\xff\xfe\xfd")
         self.dispatch.reap_results(now_ms=self.clock.now_ms())
-        self.assertEqual(self.store.get(tid).status, ThoughtStatus.EXECUTING)
+        self.assertEqual(self.store.find_by_prefix(tid).status, ThoughtStatus.EXECUTING)
 
         (self.results_dir / f"{tid}-a2.json").write_text(
             json.dumps({"outcome": "done", "artifacts": "not-a-list"}), encoding="utf-8"
         )
         self.dispatch.reap_results(now_ms=self.clock.now_ms())
-        self.assertEqual(self.store.get(tid).status, ThoughtStatus.EXECUTING)
+        self.assertEqual(self.store.find_by_prefix(tid).status, ThoughtStatus.EXECUTING)
 
         (self.results_dir / f"{tid}-a2.json").write_text(
             json.dumps({"outcome": "done", "artifacts": ["ok.md"]}), encoding="utf-8"
         )
         self.dispatch.reap_results(now_ms=self.clock.now_ms())
-        self.assertEqual(self.store.get(tid).status, ThoughtStatus.DONE)
+        self.assertEqual(self.store.find_by_prefix(tid).status, ThoughtStatus.DONE)
 
     def test_l0_lease_expiry_never_retries_and_inbox_quarantine_and_per_file_events(self) -> None:
-        from mind.domain.events import ThoughtIngested
+        from mind.domain.events import DomainEvent, ThoughtIngested
 
         ingested_events: list[ThoughtIngested] = []
-        self.events.subscribe(ThoughtIngested, ingested_events.append)
+        def record(event: DomainEvent) -> None:
+            if isinstance(event, ThoughtIngested):
+                ingested_events.append(event)
+
+        self.events.subscribe(ThoughtIngested, record)
 
         self.inbox_dir.mkdir(parents=True, exist_ok=True)
         # Malformed shapes must be quarantined without blocking later valid files
@@ -356,10 +366,10 @@ class TestLifecycle(unittest.TestCase):
         d = self.dispatch.maybe_dispatch(now_ms=self.clock.now_ms())
         self.assertEqual(d["level"], "L0")
         l0_id = d["thought_id"]
-        self.assertEqual(self.store.get(l0_id).seen_count, 2)
+        self.assertEqual(self.store.find_by_prefix(l0_id).seen_count, 2)
         self.clock.advance(35 * 60_000)
         self.dispatch.reap_results(now_ms=self.clock.now_ms())
-        self.assertEqual(self.store.get(l0_id).status, ThoughtStatus.DROPPED)
+        self.assertEqual(self.store.find_by_prefix(l0_id).status, ThoughtStatus.DROPPED)
 
     def test_tick_isolates_scheduled_failure(self) -> None:
         from unittest import mock

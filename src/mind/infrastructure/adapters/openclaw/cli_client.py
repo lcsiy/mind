@@ -32,7 +32,7 @@ def resolve_openclaw_binary(home: Path | None = None) -> tuple[str, str] | None:
                 if parts:
                     node = parts[0]
                 for part in parts:
-                    if part.endswith("entry.js") or part.endswith("index.js"):
+                    if part.endswith(("entry.js", "index.js")):
                         entry = part
                         break
                 break

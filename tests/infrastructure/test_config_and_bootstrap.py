@@ -132,7 +132,7 @@ class TestConfigAndBootstrap(unittest.TestCase):
             self.assertNotIn("Leng", text)
 
             arch = proj.append_archive([t], now)
-            self.assertIsNotNone(arch)
+            assert arch is not None
             self.assertEqual(Path(arch).name, "idea-archive-2026-12.md")
             self.assertIn("# Idea Ledger归档", Path(arch).read_text(encoding="utf-8"))
 

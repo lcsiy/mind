@@ -1,6 +1,7 @@
 """Host-agnostic TOML configuration loader with safe standalone defaults."""
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -8,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from mind.domain.models import Level
+from mind.domain.policies.funnel import DEFAULT_FUNNEL, FunnelPolicy
 
 
 @dataclass(frozen=True)
@@ -50,6 +52,7 @@ class FilterSettings:
     resonance_threshold: float = 0.88
     resonance_done_days: int = 7
     l0_max_age_min: int = 15
+    funnel: FunnelPolicy = DEFAULT_FUNNEL
     ttl_hours: dict[Level, int] = field(
         default_factory=lambda: {
             Level.L0: 24,
@@ -71,6 +74,7 @@ class DispatchSettings:
     max_attempts: int = 2
     recent_dedupe_days: int = 3
     max_active_pending: int = 200
+    max_l1_per_day: int = 4
 
 
 @dataclass(frozen=True)
@@ -95,6 +99,12 @@ class SimilaritySettings:
     ollama_url: str = "http://localhost:11434/api/embeddings"
     model: str = "qwen3-embedding:0.6b"
     timeout_sec: float = 2.0
+    cold_start_timeout_sec: float = 10.0
+
+    def __post_init__(self) -> None:
+        for value in (self.timeout_sec, self.cold_start_timeout_sec):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("similarity timeouts must be finite and positive")
 
 
 @dataclass(frozen=True)
@@ -162,6 +172,19 @@ def default_home() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def _number(value: object, key: str) -> float:
+    # TOML booleans coerce to 0/1 in Python. False must never disable a gate.
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{key} must be numeric")
+    return float(value)
+
+
+def _integer(value: object, key: str, minimum: int) -> int:
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{key} must be an integer >= {minimum}")
+    return value
+
+
 def load_config(config_path: Path | str | None = None) -> MindConfig:
     home = default_home()
     cfg_file = (
@@ -225,6 +248,12 @@ def load_config(config_path: Path | str | None = None) -> MindConfig:
         resonance_threshold=float(fl.get("resonance_threshold", 0.88)),
         resonance_done_days=int(fl.get("resonance_done_days", 7)),
         l0_max_age_min=int(fl.get("l0_max_age_min", 15)),
+        funnel=FunnelPolicy(
+            min_value=_number(fl.get("l1_min_value", 0.5), "l1_min_value"),
+            half_life_hours=_number(fl.get("l1_half_life_hours", 6), "l1_half_life_hours"),
+            idle_hours=_number(fl.get("l1_idle_hours", 12), "l1_idle_hours"),
+            resonance_gap_min=_integer(fl.get("resonance_gap_min", 15), "resonance_gap_min", 1),
+        ),
         ttl_hours=ttl_hours,
     )
 
@@ -239,6 +268,7 @@ def load_config(config_path: Path | str | None = None) -> MindConfig:
         max_attempts=int(dp.get("max_attempts", 2)),
         recent_dedupe_days=int(dp.get("recent_dedupe_days", 3)),
         max_active_pending=int(dp.get("max_active_pending", 200)),
+        max_l1_per_day=_integer(dp.get("max_l1_per_day", 4), "max_l1_per_day", 0),
     )
 
     ak = raw.get("ask", {})
@@ -262,7 +292,8 @@ def load_config(config_path: Path | str | None = None) -> MindConfig:
         use_embeddings=bool(sm.get("use_embeddings", True)),
         ollama_url=str(sm.get("ollama_url", SimilaritySettings.ollama_url)),
         model=str(sm.get("model", SimilaritySettings.model)),
-        timeout_sec=float(sm.get("timeout_sec", 2.0)),
+        timeout_sec=_number(sm.get("timeout_sec", 2.0), "timeout_sec"),
+        cold_start_timeout_sec=_number(sm.get("cold_start_timeout_sec", 10.0), "cold_start_timeout_sec"),
     )
 
     pc = raw.get("perception", {})

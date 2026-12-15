@@ -14,7 +14,7 @@ from mind.application.perception_service import PerceptionService
 from mind.application.report_service import ReportService
 from mind.application.sense_registry import SenseRegistry
 from mind.application.tick_coordinator import TickCoordinator
-from mind.domain.events import EventBus
+from mind.domain.events import DomainEvent, EmbeddingHealth, EventBus
 from mind.domain.models import PromptIdentity
 from mind.domain.policies.dispatch import DispatchConfig, DispatchPolicy
 from mind.domain.policies.filters import (
@@ -111,6 +111,7 @@ def _build_sense_registry(
                     if raw_bili_cfg
                     else None,
                     keywords=list(bili_cfg.get("keywords", [])),
+                    use_mind_interests=bili_cfg.get("use_mind_interests") is True,
                     enabled=bool(bili_cfg.get("enabled", True)),
                     weight=float(bili_cfg.get("weight", 1.0)),
                     cooldown_min=int(bili_cfg.get("cooldown_min", 90)),
@@ -172,11 +173,20 @@ def build_container(
         owner_name=cfg.mind.owner_name,
         archive_prefix=cfg.mind.archive_prefix,
     )
+
+    # Keep both health projections best-effort, independent of the inbox transaction.
+    def save_embedding_health(event: DomainEvent) -> None:
+        store.set_json("embedding_health", event.to_dict(), now_ms=event.ts)
+
+    events.subscribe(EmbeddingHealth, save_embedding_health)
+
     similarity = OllamaSimilarityEngine(
         enabled=cfg.similarity.use_embeddings,
         url=cfg.similarity.ollama_url,
         model=cfg.similarity.model,
         timeout_sec=cfg.similarity.timeout_sec,
+        cold_start_timeout_sec=cfg.similarity.cold_start_timeout_sec,
+        on_health=lambda status, reason: events.publish(EmbeddingHealth(clock.now_ms(), status, reason)),
     )
     registry = _build_sense_registry(cfg, conversation)
 
@@ -207,10 +217,10 @@ def build_container(
         ResonanceFilter(
             similarity=similarity,
             threshold=cfg.filters.resonance_threshold,
-            repo=store,
+            repo=store if cfg.similarity.use_embeddings else None,
         ),
         ForgettingFilter(forget_prob_l1=cfg.filters.forget_prob_l1),
-    ])
+    ], funnel=cfg.filters.funnel)
     scoring = DefaultScoringStrategy(cfg.filters.ttl_hours)
     dispatch_policy = DispatchPolicy(
         DispatchConfig(
@@ -223,9 +233,12 @@ def build_container(
             max_attempts=cfg.dispatch.max_attempts,
             recent_dedupe_days=cfg.dispatch.recent_dedupe_days,
             max_active_pending=cfg.dispatch.max_active_pending,
+            max_l1_per_day=cfg.dispatch.max_l1_per_day,
+            l0_max_age_min=cfg.filters.l0_max_age_min,
             tz_offset_hours=tz_h,
         ),
         scoring=scoring,
+        funnel=cfg.filters.funnel,
     )
 
     perception = PerceptionService(
@@ -239,6 +252,8 @@ def build_container(
         max_external_per_pulse=cfg.perception.max_external_per_pulse,
         tz_offset_hours=tz_h,
     )
+    bili = registry.get("bilibili")
+    share_interests = isinstance(bili, BilibiliSense) and bili.enabled and bili.use_mind_interests
     ideation = IdeationService(
         clock=clock,
         thoughts=store,
@@ -253,6 +268,7 @@ def build_container(
         events=events,
         prompt_path=cfg.prompts_dir / "think.md",
         inbox_dir=cfg.inbox_dir,
+        interests_path=cfg.data_dir / "public-interests.json" if share_interests else None,
         ttl_hours=cfg.filters.ttl_hours,
         identity=identity,
         bank_path=cfg.mind.bank_path,
@@ -274,7 +290,6 @@ def build_container(
         mind_bin=mind_bin,
         identity=identity,
         bank_path=cfg.mind.bank_path,
-        l0_max_age_min=cfg.filters.l0_max_age_min,
         tz_offset_hours=tz_h,
         record_execution_fn=store.record_execution,
     )
@@ -306,6 +321,7 @@ def build_container(
         stale_job_hours=cfg.schedule.stale_job_hours,
     )
     report = ReportService(
+        dispatch_policy=dispatch_policy,
         clock=clock,
         thoughts=store,
         percepts=percept_repo,

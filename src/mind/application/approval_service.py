@@ -122,7 +122,7 @@ class ApprovalService:
     def approve(self, thought_id: str, *, now_ms: int | None = None) -> dict[str, Any]:
         now = now_ms if now_ms is not None else self.clock.now_ms()
         t = self.thoughts.find_by_prefix(thought_id)
-        if t.status in RESOLVED_STATUSES:
+        if t.is_observation or t.status == ThoughtStatus.DORMANT or t.status in RESOLVED_STATUSES:
             return {"ok": False, "error": f"cannot approve status={t.status.value}"}
         t.approved = True
         transition(t, ThoughtStatus.PENDING, now, "")
@@ -180,8 +180,8 @@ class ApprovalService:
         level = Level(lvl_key)
         now = now_ms if now_ms is not None else self.clock.now_ms()
         t = self.thoughts.find_by_prefix(thought_id)
-        if t.status == ThoughtStatus.DONE:
-            return {"ok": False, "error": "cannot change level of done thought"}
+        if t.is_observation or t.status in (ThoughtStatus.DONE, ThoughtStatus.DORMANT):
+            return {"ok": False, "error": f"cannot change level of {t.status.value} thought"}
         t.level = level
         t.expires_at = t.created_at + ttl_ms(level, self.ttl_hours)
 

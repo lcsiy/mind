@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Portable offline fallback. Only inspect the Git index; run the project suite separately."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def main():
+    subprocess.run(["git", "diff", "--cached", "--check"], check=True)
+    names = git("diff", "--cached", "--name-only", "--no-renames", "--diff-filter=AM", "-z")
+    staged = {p for p in names.split(b"\0") if p}
+    errors = []
+    for line in git("ls-files", "--stage", "-z").split(b"\0"):
+        if not line:
+            continue
+        fields, raw = line.split(b"\t", 1)
+        mode, oid, stage = fields.split()
+        if raw not in staged or not mode.startswith(b"100") or stage != b"0":
+            continue
+        name = os.fsdecode(raw)
+        file = Path(name)
+        ext = file.suffix.lower()
+        if file.name.lower() in {".env", ".env.local", ".env.production", "id_rsa", "id_ed25519"}:
+            errors.append(name + " 疑似本地凭据，请改用不含秘密的示例文件")
+            continue
+        if ext not in {".py", ".pyi", ".json", ".mjs", ".cjs", ".sh", ".bash", ".go"}:
+            continue
+        if int(git("cat-file", "-s", oid)) > 4 * 1024 * 1024:
+            print("大文件未做语法检查", name, file=sys.stderr)
+            continue
+        data = git("cat-file", "blob", oid)
+        try:
+            if ext in {".py", ".pyi"}:
+                compile(data, name, "exec", dont_inherit=True)
+            elif ext == ".json":
+                if file.name.startswith(("tsconfig", "jsconfig")) or ".vscode" in file.parts:
+                    continue  # 这些工具允许 JSONC
+                json.loads(data)
+            else:
+                if ext == ".go":
+                    cmd = ["gofmt", "-e"]
+                elif ext in {".mjs", ".cjs"}:
+                    cmd = ["node", "--check", "--input-type=" + ("module" if ext == ".mjs" else "commonjs")]
+                else:
+                    cmd = ["bash" if ext == ".bash" or b"bash" in data[:128].split(b"\n")[0] else "sh", "-n"]
+                if not shutil.which(cmd[0]):
+                    print("未安装", cmd[0], "跳过语法检查", name, file=sys.stderr)
+                    continue
+                subprocess.run(cmd, input=data, stdout=subprocess.DEVNULL, check=True)
+        except (SyntaxError, ValueError, OSError, subprocess.CalledProcessError) as exc:
+            errors.append(f"{name} {exc}")
+    if errors:
+        raise SystemExit("\n".join(errors))
+
+
+if __name__ == "__main__":
+    main()

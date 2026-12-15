@@ -309,6 +309,7 @@ class TestAdapters(unittest.TestCase):
             )
             mrun.assert_not_called()
             self.assertTrue(dry.ok)
+            assert dry.data is not None
             self.assertEqual(dry.data["via"], "gateway-rpc")
             self.assertTrue(dry.data["dryRun"])
             self.assertEqual(dry.data["idempotencyKey"], "idem-1")

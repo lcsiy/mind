@@ -66,8 +66,8 @@ class TestFiltersAndPolicies(unittest.TestCase):
         l1 = _make_thought("id1", Level.L1, "翻日志")
         self.assertIsNone(flt.evaluate(l0, [], ts(11)))
         dec = flt.evaluate(l1, [], ts(11))
-        self.assertIsNotNone(dec)
-        self.assertEqual(dec.target_status, ThoughtStatus.DROPPED)
+        assert dec is not None
+        self.assertEqual(dec.target_status, ThoughtStatus.DORMANT)
 
     def test_resonance_against_recent_done_and_pending(self) -> None:
         now = ts(12, 0)
@@ -135,6 +135,7 @@ class TestFiltersAndPolicies(unittest.TestCase):
         # L0 bypasses 45min task gap
         d1 = pol.select(now, ctrl, dsp, [l1, l0], last_owner_active_ms=0)
         self.assertTrue(d1.fire)
+        assert d1.thought is not None
         self.assertEqual(d1.thought.id, "t0")
 
         # If owner spoke 3 min ago, L0 skips due to l0_activity; L1 still blocked by min_gap

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 import unicodedata
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, TypeGuard
 
 
 class Level(StrEnum):
@@ -17,6 +18,8 @@ class Level(StrEnum):
 
 
 class ThoughtStatus(StrEnum):
+    OBSERVING = "observing"
+    DORMANT = "dormant"
     PENDING = "pending"
     EXECUTING = "executing"
     DONE = "done"
@@ -35,6 +38,18 @@ class Outcome(StrEnum):
 class SenseKind(StrEnum):
     INTERNAL = "internal"
     EXTERNAL = "external"
+
+
+def valid_embedding(vector: object) -> TypeGuard[list[float]]:
+    """Check both cached vectors and incoming responses before cosine comparison."""
+    if not isinstance(vector, list) or not vector:
+        return False
+    try:
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in vector):
+            return False
+        return 0 < sum(float(v) ** 2 for v in vector) < math.inf
+    except OverflowError:
+        return False
 
 
 def normalize_text(text: str) -> str:
@@ -63,6 +78,7 @@ class RawThought:
     content: str
     source: str = ""
     percept_ids: tuple[str, ...] = ()
+    observation: bool = False
 
 
 @dataclass(frozen=True)
@@ -112,6 +128,11 @@ class Thought:
     percept_ids: tuple[str, ...] = ()
     feedback: list[dict[str, Any]] = field(default_factory=list)
 
+    @property
+    def is_observation(self) -> bool:
+        # The ID namespace survives a transition to expired, dropped or duplicate.
+        return self.status == ThoughtStatus.OBSERVING or self.id.startswith("obs-")
+
 
 @dataclass(frozen=True)
 class ExecutionResult:
@@ -160,6 +181,7 @@ class DispatchState:
     last_exec_at: int = 0
     recent_executed: list[dict[str, Any]] = field(default_factory=list)
     updated_at: int = 0
+    l1_count: int = 0
 
 
 @dataclass(frozen=True)

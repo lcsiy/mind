@@ -4,8 +4,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from mind.application.ideation_service import daily_intake
 from mind.domain.events import EventBus, LedgerGenerated, ReportDispatched
 from mind.domain.models import Level, PromptIdentity, ThoughtStatus
+from mind.domain.policies.dispatch import DispatchPolicy
 from mind.domain.policies.time_window import day_key
 from mind.domain.ports import (
     AgentRuntime,
@@ -32,6 +34,7 @@ class ReportService:
         reports_dir: Path,
         bank_path: Path,
         mind_bin: Path,
+        dispatch_policy: DispatchPolicy,
         identity: PromptIdentity = PromptIdentity(),
         max_pulses_per_day: int = 0,
         recent_dedupe_days: int = 3,
@@ -47,6 +50,7 @@ class ReportService:
         self.reports_dir = Path(reports_dir)
         self.bank_path = Path(bank_path)
         self.mind_bin = Path(mind_bin)
+        self.dispatch_policy = dispatch_policy
         self.identity = identity
         self.max_pulses_per_day = max_pulses_per_day
         self.recent_dedupe_days = recent_dedupe_days
@@ -60,6 +64,8 @@ class ReportService:
             today, self.recent_dedupe_days * 86_400_000, now
         )
         active = self.thoughts.list_active()
+        intake = daily_intake(self.states.get_json("processed_inbox"), today)
+        funnel = self.dispatch_policy.snapshot(active, dispatch_state, now)
         pending = [t for t in active if t.status == ThoughtStatus.PENDING]
         awaiting = [t for t in active if t.status == ThoughtStatus.AWAITING]
         oldest = min(pending, key=lambda t: t.created_at) if pending else None
@@ -72,7 +78,7 @@ class ReportService:
 
         pulse_cap = "∞" if self.max_pulses_per_day <= 0 else str(self.max_pulses_per_day)
         level_summary = " / ".join(
-            f"{lvl.value} {sum(1 for t in new_today if t.level == lvl)}"
+            f"{lvl.value} {sum(1 for t in new_today if t.level == lvl and not t.is_observation)}"
             for lvl in (Level.L0, Level.L1, Level.L2, Level.L3)
         )
 
@@ -80,8 +86,12 @@ class ReportService:
             f"# 账本 {today}",
             "",
             f"- 脉冲：{rhythm.fire_count} 次（上限 {pulse_cap}）",
-            f"- 执行：{dispatch_state.exec_count} 次（L0 消息 {dispatch_state.l0_count}，任务 {dispatch_state.task_count}）",
-            f"- 新增：{len(new_today)} 条（{level_summary}）",
+            f"- 入库原始念头 {intake['total']} 条，合并 {intake['duplicate']} 条，过滤丢弃 {intake['dropped']} 条",
+            f"- L1 随机遗忘 {intake['forgotten']} 条，独立复现唤起 {intake['awakened']} 条，当前休眠 {funnel['dormant']} 条",
+            f"- 新增记录 {len(new_today)} 条（观察 {sum(t.is_observation for t in new_today)} / {level_summary}）",
+            f"- 当前观察 {funnel['observing']} 条，L1 暂存 {funnel['held']} 条，通过价值筛选（含重试）{funnel['qualified']} 条",
+            f"- 今日自主预算 {funnel['l1_used']}/{funnel['l1_limit'] or '不限'}（含重试）",
+            f"- 派发 {dispatch_state.exec_count} 次（L0 消息 {dispatch_state.l0_count}，任务 {dispatch_state.task_count}）",
             f"- 完成：{len(done_today)} 条",
             f"- 活跃 pending：{len(pending)} 条；awaiting：{len(awaiting)} 条",
         ]
@@ -129,6 +139,8 @@ class ReportService:
             "path": str(out_path),
             "pending": len(pending),
             "awaiting": len(awaiting),
+            "intake": intake,
+            "funnel": funnel,
         }
 
     def dispatch_report(
