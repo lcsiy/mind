@@ -164,6 +164,7 @@ def _build_openclaw_runtime(cfg: MindConfig, conversation: ConversationSource) -
     return OpenClawAgentRuntime(
         cli=cli,
         sessions=sessions,
+        bounded_turns=opts.get("bounded_turns") is True,
         think_session_key=str(opts.get("think_session_key") or "agent:main:mind-think"),
         ask_session_key=str(opts.get("ask_session_key") or "agent:main:mind-ask"),
         job_delay=str(opts.get("job_delay") or "30s"),

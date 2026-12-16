@@ -23,11 +23,13 @@ from mind.domain.ports import (
     AgentRuntime,
     BankViewProjector,
     Clock,
+    Notifier,
     ConversationSource,
     StateRepository,
     ThoughtRepository,
 )
 from mind.domain.state_machine import RESOLVED_STATUSES, transition
+from mind.shared.fs import atomic_write
 from mind.shared.templates import render_template
 
 _OUTCOME_RE = re.compile(r"^\s*(?:-\s*)?outcome:\s*(done|blocked|failed)\b", re.IGNORECASE)
@@ -105,6 +107,7 @@ class DispatchService:
         bank_path: Path | None = None,
         tz_offset_hours: int = 8,
         record_execution_fn=None,
+        direct_notifier: Notifier | None = None,
     ) -> None:
         self.clock = clock
         self.thoughts = thoughts
@@ -122,6 +125,7 @@ class DispatchService:
         self.expiry_cfg = ExpiryConfig(dispatch_policy.cfg.l0_max_age_min, dispatch_policy.funnel)
         self.tz_offset_hours = tz_offset_hours
         self._record_execution = record_execution_fn
+        self.direct_notifier = direct_notifier
 
     def _find_result_file(self, thought) -> Path | None:
         if thought.attempts > 0:
@@ -261,15 +265,16 @@ class DispatchService:
             return {"fire": False, "reason": decision.reason, **details}
 
         pick = decision.thought
-        if not self.prompt_path.is_file():
+        direct = self.direct_notifier if pick.level == Level.L0 else None
+        if not direct and not self.prompt_path.is_file():
             return {"fire": False, "reason": "prompt_missing", **details}
-        template = self.prompt_path.read_text(encoding="utf-8").strip()
-        if not template:
+        template = "" if direct else self.prompt_path.read_text(encoding="utf-8").strip()
+        if not direct and not template:
             return {"fire": False, "reason": "prompt_empty", **details}
 
         next_attempt = pick.attempts + 1
         result_path = self.results_dir / f"{pick.id}-a{next_attempt}.json"
-        model = self.runtime.preferred_model()
+        model = None if direct else self.runtime.preferred_model()
 
         if dry_run:
             return {
@@ -300,7 +305,7 @@ class DispatchService:
             },
         )
 
-        if not self.runtime.dispatch_exec(pick.id, prompt, model):
+        if not direct and not self.runtime.dispatch_exec(pick.id, prompt, model):
             return {"fire": False, "reason": "dispatch_failed"}
 
         transition(pick, ThoughtStatus.EXECUTING, now, "执行中")
@@ -335,6 +340,18 @@ class DispatchService:
                 attempt=pick.attempts,
             )
         )
+        # The executing lease and one allowed attempt are durable before this side effect.
+        if direct is not None:
+            try:
+                receipt = direct.send(pick.content)
+                message_id = receipt.message_id if receipt.ok else None
+            except Exception:
+                message_id = None
+            atomic_write(result_path, json.dumps({
+                "outcome": "done" if message_id else "blocked",
+                "summary": "已收到消息回执" if message_id else "投递未确认，不重发",
+                "message_id": message_id,
+            }, ensure_ascii=False))
         return {
             "fire": True,
             "thought_id": pick.id,

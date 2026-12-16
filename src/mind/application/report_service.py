@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from uuid import uuid4
 from typing import Any
 
+from mind.application.written_result import read_result
 from mind.application.ideation_service import daily_intake
 from mind.domain.events import EventBus, LedgerGenerated, ReportDispatched
 from mind.domain.models import Level, PromptIdentity, ThoughtStatus
@@ -12,6 +14,7 @@ from mind.domain.policies.time_window import day_key
 from mind.domain.ports import (
     AgentRuntime,
     Clock,
+    Notifier,
     PerceptRepository,
     StateRepository,
     ThoughtRepository,
@@ -35,6 +38,7 @@ class ReportService:
         bank_path: Path,
         mind_bin: Path,
         dispatch_policy: DispatchPolicy,
+        draft_notifier: Notifier | None = None,
         identity: PromptIdentity = PromptIdentity(),
         max_pulses_per_day: int = 0,
         recent_dedupe_days: int = 3,
@@ -52,6 +56,7 @@ class ReportService:
         self.mind_bin = Path(mind_bin)
         self.dispatch_policy = dispatch_policy
         self.identity = identity
+        self.draft_notifier = draft_notifier
         self.max_pulses_per_day = max_pulses_per_day
         self.recent_dedupe_days = recent_dedupe_days
         self.tz_offset_hours = tz_offset_hours
@@ -143,6 +148,56 @@ class ReportService:
             "funnel": funnel,
         }
 
+    def _snapshot(self, today: str, now: int) -> str:
+        intake = daily_intake(self.states.get_json("processed_inbox"), today)
+        lines = [
+            (f"{today} 截至本轮，念头 {intake['total']}，观察 {intake['observing']}，"
+            f"唤起 {intake['awakened']}，合并 {intake['duplicate']}。")
+        ]
+        current = self.thoughts.list_created_on_day(today)
+        completed = self.thoughts.list_done_on_day(today, self.tz_offset_hours)
+        waiting = self.thoughts.list_by_status([ThoughtStatus.AWAITING])
+        notes = [
+            x for x in current
+            if x.is_observation and not x.percept_ids
+            and x.status in (ThoughtStatus.OBSERVING, ThoughtStatus.EXPIRED)
+        ]
+        for label, rows in (("完成", completed), ("观察", notes), ("待确认", waiting)):
+            lines.append(f"{label}共 {len(rows)} 条，摘录：")
+            for item in sorted(rows, key=lambda x: x.updated_at)[-4:]:
+                title = " ".join(item.content.split())[:85]
+                lines.append(f"{item.level.value if not item.is_observation else '观察'} {item.id} {title}")
+        return "\n".join(lines)[:1600]
+
+    def collect_draft(self, now: int) -> str | None:
+        if self.draft_notifier is None:
+            return None
+        job = self.states.get_json("report_draft", {})
+        if job.get("status") != "waiting":
+            return None
+
+        def record(status: str) -> str:
+            job["status"] = status
+            self.states.set_json("report_draft", job, now)
+            return status
+
+        if job["day"] != day_key(now, self.tz_offset_hours) or now >= job["deadline"]:
+            return record("expired")
+        if self.states.load_control().paused:
+            return record("cancelled")
+        result = read_result(self.reports_dir / f"draft-{job['id']}.json")
+        if result is None:
+            return None
+        text = result.get("text")
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 800 or text.strip() == "NO_REPLY":
+            return record("invalid")
+        record("attempted")
+        try:
+            receipt = self.draft_notifier.send(text.strip())
+        except Exception:
+            return record("unconfirmed")
+        return record("sent" if receipt.ok and receipt.message_id else "unconfirmed")
+
     def dispatch_report(
         self,
         *,
@@ -162,13 +217,21 @@ class ReportService:
 
         today = day_key(now, self.tz_offset_hours)
         ledger_path = self.reports_dir / f"ledger-{today}.md"
-        if not ledger_path.is_file():
+        drafting = self.draft_notifier is not None
+        if drafting and self.states.get_json("report_draft", {}).get("day") == today:
+            return {"fire": False, "reason": "already_dispatched"}
+        if drafting and ("{{RESULT_PATH}}" not in template or "{{SNAPSHOT}}" not in template):
+            return {"fire": False, "reason": "missing_draft_placeholders"}
+        draft_id = uuid4().hex
+        if not dry_run and not ledger_path.is_file():
             self.generate_ledger(now_ms=now)
 
         prompt = render_template(
             template,
             {
                 "LEDGER_PATH": str(ledger_path),
+                "RESULT_PATH": str(self.reports_dir / f"draft-{draft_id}.json"),
+                "SNAPSHOT": self._snapshot(today, now) if drafting else "",
                 "BANK_PATH": str(self.bank_path),
                 "OWNER_ID": self.identity.owner_id,
                 "OWNER_NAME": self.identity.owner_name,
@@ -184,5 +247,9 @@ class ReportService:
         if not self.runtime.dispatch_report(today, prompt, model):
             return {"fire": False, "reason": "dispatch_failed"}
 
+        if drafting:
+            self.states.set_json("report_draft", {
+                "day": today, "id": draft_id, "status": "waiting", "deadline": now + 20 * 60_000,
+            }, now)
         self.events.publish(ReportDispatched(ts=now, day=today, run_id=today))
         return {"fire": True, "day": today, "model": model}

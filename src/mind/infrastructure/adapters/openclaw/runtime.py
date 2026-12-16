@@ -17,6 +17,7 @@ class OpenClawAgentRuntime:
         *,
         think_session_key: str = "agent:main:mind-think",
         ask_session_key: str = "agent:main:mind-ask",
+        bounded_turns: bool = False,
         job_delay: str = "30s",
         think_timeout_sec: int = 900,
         exec_timeout_sec: int = 600,
@@ -28,6 +29,7 @@ class OpenClawAgentRuntime:
         self.sessions = sessions
         self.think_session_key = think_session_key
         self.ask_session_key = ask_session_key
+        self.bounded_turns = bounded_turns
         self.job_delay = job_delay
         self.think_timeout_sec = think_timeout_sec
         self.exec_timeout_sec = exec_timeout_sec
@@ -38,13 +40,24 @@ class OpenClawAgentRuntime:
     def preferred_model(self) -> str | None:
         return self.sessions.get_main_session_model()
 
+    def _write_turn(self, name: str, prompt: str, model: str | None, timeout: int) -> bool:
+        return self.cli.cron_add(
+            name=name, at="5s", session="isolated", message=prompt,
+            tools="write", light_context=True, model=model, timeout_seconds=timeout,
+            no_deliver=True, wake="now", delete_after_run=True,
+        ).ok
+
+    def dispatch_review(self, run_id: str, prompt: str, model: str | None) -> bool:
+        return self._write_turn(f"mind-run-review-{run_id}", prompt, model, 300)
+
     def dispatch_think(self, run_id: str, prompt: str, model: str | None) -> bool:
         res = self.cli.cron_add(
             name=f"mind-run-think-{run_id}",
             at=self.job_delay,
-            session=f"session:{self.think_session_key}",
+            session="isolated" if self.bounded_turns else f"session:{self.think_session_key}",
+            light_context=self.bounded_turns,
             message=prompt,
-            tools="*",
+            tools="write" if self.bounded_turns else "*",
             model=model,
             timeout_seconds=self.think_timeout_sec,
             no_deliver=True,
@@ -84,6 +97,8 @@ class OpenClawAgentRuntime:
         return res.ok
 
     def dispatch_report(self, day: str, prompt: str, model: str | None) -> bool:
+        if self.bounded_turns:
+            return self._write_turn(f"mind-run-report-{day}", prompt, model, self.report_timeout_sec)
         res = self.cli.cron_add(
             name=f"mind-run-report-{day}",
             at="5s",

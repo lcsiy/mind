@@ -23,6 +23,7 @@ Mind 采用**六边形架构（Ports and Adapters）**，用领域驱动设计�
 ├──────────────────────────────────────────────────────────────────────────────────┤
 │  TickCoordinator    PerceptionService    IdeationService     DispatchService     │
 │  SenseRegistry      ApprovalService      ReportService       MaintenanceService  │
+│  ExplorationService                                                              │
 └────────────────────────┬───────────────────────────────────────────┬─────────────┘
                          ▼                                           ▼
 ┌──────────────────────────────────────────────────┐    ┌──────────────────────────┐
@@ -42,6 +43,7 @@ Mind 采用**六边形架构（Ports and Adapters）**，用领域驱动设计�
 │  AgentRuntime / Notifier / ConversationSource / Sense      │       │
 │  ThoughtRepository / StateRepository / PerceptRepository   │       │
 │  Clock / SimilarityEngine / BankViewProjector              │       │
+│  EvidenceReviewer / VideoExplorer                          │       │
 └────────────────────────────────────────────────────────────┘       │
                          ▲                                           │
                          │                                           ▼
@@ -51,6 +53,7 @@ Mind 采用**六边形架构（Ports and Adapters）**，用领域驱动设计�
 │  Persistence   SqliteStore (WAL) / SqlitePerceptAdapter / MarkdownBankProjector  │
 │  Host          AdapterRegistry / CommandAgentRuntime / JsonlConversationSource   │
 │  Senses        RecentChatSense, MemoryGlimpseSense, CommandSense, BilibiliSense  │
+│  Exploration   BilibiliExplorer                                                  │
 │  Similarity    OllamaSimilarityEngine      Audit   JsonlAuditLogger              │
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -129,8 +132,9 @@ print(json.load(sys.stdin)["funnel"]["candidates"][0]["id"])
 | 2 | `reap` | 读取已有结果，处理租约到期、消息失效、休眠到期和硬性期限 |
 | 3 | `ingest` | 解析收件箱文件，识别重复、记录观察、筛选或唤起候选 |
 | 4 | `pulse` | 判断是否到了思考时机。触发时收集感知，构造提示词并派发思考回合 |
-| 5 | `dispatch` | 在合格候选中至多选择一条，交给运行时执行 |
+| 5 | `dispatch` | 在合格候选中至多选择一条，执行或直接通知 |
 | 6 | `ask` | 在执行时窗内批量请示尚未通知、未经批准的 L2 |
+| 7 | `exploration` | 按需探索一项已确认的公开兴趣或回收选片结果 |
 
 新入库的条目有机会在同一轮派发。本轮思考产生的文件则要等下次入库。宿主可以异步执行，Mind 通过文件衔接不同进程的回合。
 
@@ -138,11 +142,11 @@ print(json.load(sys.stdin)["funnel"]["candidates"][0]["id"])
 
 [RhythmPolicy](src/mind/domain/policies/rhythm.py) 默认在 **09:00–23:00** 评估思考。到达下一次计划时间后，触发概率为 70%，用户在最近 10 分钟内活跃也会推迟思考。常规间隔为 30 分钟加 0–10 分钟随机抖动。概率未命中或遇到冷却时重新排期，运行时拒绝思考派发时默认 5 分钟后再试。
 
-[PerceptionService](src/mind/application/perception_service.py) 只在实际触发思考或手动运行 `perceive` 时采样。
+[PerceptionService](src/mind/application/perception_service.py) 在思考评估通过节律检查后或手动运行 `perceive` 时采样。
 
 - **内部感知**读取近期对话与记忆片段。思考上下文还包含用户方向、待选任务、近期观察和已完成事项。休眠内容不进入队列摘要。
 - **外部感知**默认有 50% 概率启动。`SenseRegistry` 排除禁用、冷却中或权重非正的来源，再按权重无放回抽样，默认每轮最多选一个来源。
-- **感知留存**以 `Percept` 表示线索，记录来源、摘要、观察时间和有效期。外部线索默认保留 12 小时，本轮没采到新内容时可复用。单个感官失败会产生 `sense_failed` 事件。
+- **感知留存**以 `Percept` 表示线索，记录来源、摘要、观察时间和有效期。外部线索默认保留 12 小时。轻量模式仅呈现本轮采样，启用自主兴趣后始终排除旧 B 站缓存。单个感官失败会产生 `sense_failed` 事件。
 
 ## 决策漏斗
 
@@ -304,9 +308,24 @@ L1 重试免首次价值门槛，仍受间隔、负反馈和日预算限制。�
 3. 如需定制语气，复制通用模板至 `config/prompts.local/`，设置 `[mind].prompts_dir = "config/prompts.local"`。保留收件箱、结果和账本路径占位符。
 4. 在宿主环境检查 `bin/mind status`、`bin/mind senses` 和 `bin/mind pulse --force --dry-run`。确认 Gateway 正在运行、后台账户可访问相关路径后，只配置一个每 60 秒执行仓库内 `bin/mind tick` 绝对路径的周期任务。
 
-[OpenClaw 适配器](src/mind/infrastructure/adapters/openclaw/) 只读解析主会话 SQLite 及压缩事件，读取首选模型。思考和请示使用命名会话，执行和日报使用隔离会话。运行时创建一次性任务，显式请求 `--tools "*"` 并关闭自动投递。请在宿主侧配置合适的工具权限。
+[OpenClaw 适配器](src/mind/infrastructure/adapters/openclaw/) 只读解析主会话 SQLite 及压缩事件，读取首选模型。默认思考和请示使用命名会话，执行和日报使用隔离会话，创建一次性任务时请求 `--tools "*"` 并关闭自动投递。宿主须提供相应的工具权限。
 
 `mind send` 经 `openclaw gateway call send` 走 Gateway RPC，避免独立进程直接写入会话库。`send --dry-run` 只做本地预演。若提示找不到 CLI，检查[启动文件定位逻辑](src/mind/infrastructure/adapters/openclaw/cli_client.py)读取的用户级 systemd 服务和工具安装目录。
+
+### 限制模型开销
+
+[OpenClaw 示例](config/examples/openclaw.toml) 已开启 `[runtime.openclaw].bounded_turns = true`。旧实例需显式开启，并使通知端口的渠道和收件人与 Mind 身份一致。自定义提示词目录须增加 [report-draft.md](config/prompts/report-draft.md)，保留 `{{RESULT_PATH}}` 和 `{{SNAPSHOT}}`。需要宿主支持 `--light-context` 和指定路径写入。关闭轻量上下文后会恢复原始模板和命名会话。
+
+| 阶段 | 限制与交付 |
+|---|---|
+| 思考 | 每轮独立会话，只申请 `write`。方向、队列、对话和感知各限 200、800、1400、850 字符。个性语气直接写进模板。没有模型回退 |
+| 无新材料 | 上次收件箱已处理、内部上下文指纹未变、本次无新外部线索或错误时，两小时内跳过重复思考，审计原因为 `unchanged`。到期后恢复常规节律判断。强制思考不合并 |
+| L0 | 仍由原派发策略决定，先保存执行中状态和唯一一次尝试，再通过通知端口逐字发送，按原结果协议回收。缺少消息 ID 记为阻塞 |
+| L1、L2 | 原任务漏斗、执行模板、审批和运行方式保持不变 |
+| 日报 | 直接提供至多 1600 字符的统计和摘录，只允许写草稿。后续 tick 通过通知端口发送一次。草稿 20 分钟有效，跨日、暂停、格式异常不投递 |
+| 选片 | 独立短会话只接收公开主题、候选 ID、标题和字幕节选，只申请写入结果。无字幕证据不调模型 |
+
+`status` 提供上次思考提示字符数 `last_prompt_chars`、最近的日报 `report_draft` 和选片 `video_review` 状态。字符数不含宿主引导上下文，不等于账单 Token。投递前先记录尝试，崩溃或无回执时需人工核对，禁止自动重发。
 
 ### 对话控制技能
 
@@ -344,23 +363,28 @@ max_items = 1
 
 ### B 站与自主兴趣
 
-按 [示例配置](config/mind.example.toml) 启用 `[senses.bilibili]`，将 `call_script` 指向插件的 `call.py`，开启 `use_mind_interests = true`。插件配置的 `mindInterests` 指向本实例的 `data/public-interests.json`。此模式忽略手工词表。未开启时兼容原有显式关键词检索，无词时可读取首页。
+按 [示例配置](config/mind.example.toml) 启用 `[senses.bilibili]`，将 `call_script` 指向插件的 `call.py`，开启 `use_mind_interests = true`。插件配置中将 `mindInterests` 指向本实例的 `data/public-interests.json`，设置 `confirmedOnly = true`，升级前没有版本的主题即刻失效。未启用共享兴趣时兼容显式关键词检索。旧字段 `config_path` 只用于读取旧词表。共享模式两条入口均使用插件目录中的 `config.json` 或同一个 `BILI_DUTY_HOME` 目录。
 
 ```mermaid
 flowchart LR
-    T[思考回合] --> I[收件箱 public_interests]
+    T[独立思考] --> I[公开兴趣证据]
     I --> S[SQLite 入库事务]
-    S --> P[公开主题 JSON 投影]
-    P --> B[bili-scroll 混合发现]
-    H[个性化首页] --> B
-    B -->|sense| A[当轮观察线索]
-    A --> T
-    B -->|browse| V[核验、限额、站内私信]
+    S --> P[已确认主题投影]
+    P --> B[首页与单主题检索]
+    B -->|sense| A[仅当轮观察]
+    B -->|browse| M[手动核验]
+    P -->|持续想深入探索| E[每日一次主动探索]
+    E --> V[视频详情和字幕核验]
+    V --> R[隔离选片或放弃]
+    R --> D[共享判重和额度]
+    M --> D
+    D --> F[站内私信]
 ```
 
-- **生成与过期。** 在原有思考 JSON 顶层可附加 `public_interests` 数组，每轮最多取前两项。允许空数组和省略，独立于念头数量与行动漏斗。近 72 小时保留最近 6 个不同主题，提交后原子写出 `topic` 和毫秒时间 `at_ms`。投影失败记录 `sense_failed`，下一批入库时重建，消费端独立检查过期。
-- **隐私边界。** 主题可能作为查询发给外部平台。仅生成 2–20 字的公开概念，不直接提取聊天、记忆或任务正文。过滤格式异常、明显的长编号和部分身份标记。格式校验无法判断所有隐私语义。停用时同时断开插件的投影路径，避免未过期主题继续被读取。
-- **感知与投递。** 插件无有效主题时只请求账号首页，有主题时轮换检索并按 BV 去重。后台每次最多取两条短线索，当轮后失效。带 `ambient-` 感知 ID 的念头只入观察，不触发消息或执行。主动刷站由插件自行核验内容、控制入选和投递，不走 Mind 通知端口。普通消息与日报渠道维持原配置。
+- **形成。** 同一思考 JSON 顶层的 `public_interests` 数组每轮最多取前两个对象。每项包含公开短主题 `topic`、来源 `origin` 和布尔意愿 `explore`。只接受 `origin=self` 且能关联正常派发、半小时内回收的独立回合。外部材料、感知故障、强制回合、重放和旧字符串都不能提供独立证据。兴趣不占念头名额。
+- **衰减。** 按忽略空格和大小写的短名称合并。72 小时内至少两次相隔一小时的证据才能确认。内部最多 12 项，每项保留最近 3 次。原子投影最多 6 项，含版本号、公开词、最近证据时间和失效时间。插件独立检查有效期，无有效主题只看登录首页。
+- **隐私。** 主题可用于实际平台查询，仅允许 2–20 字的通用概念，禁止人名、内部资料和聊天原句。格式过滤无法判断全部语义。插件不读取 Mind 的对话或数据库。关闭联动时也要断开插件的投影路径。
+- **主动探索。** 开启轻量模式和 `[senses.bilibili].auto_browse = true`，插件须提供与 `call.py` 同目录的 `mind_browse.py` 并启用 `autoBrowse`。仅在最近 12 小时的确认回合主动表达探索意愿、未暂停、处于思考时窗且用户冷却结束后启动。每天至多一次，失败或空轮也计入。最多核验两个视频，字幕节选各限 720 字符，允许放弃或选一条。只接受当轮候选，15 分钟内回收。插件统一判重、校验剩余额度并私信指定账户，不使用 L1 预算和通用通知端口。
 
 ## 运行与排障
 

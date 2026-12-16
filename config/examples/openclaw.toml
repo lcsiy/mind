@@ -19,6 +19,8 @@ archive_prefix = "thought-bank-archive"
 adapter = "openclaw"
 
 [runtime.openclaw]
+# 思考、日报和视频核验使用隔离写入回合，L0 使用已配置的同一通知目标
+bounded_turns = true
 think_session_key = "agent:main:mind-think"
 ask_session_key = "agent:main:mind-ask"
 job_delay = "30s"

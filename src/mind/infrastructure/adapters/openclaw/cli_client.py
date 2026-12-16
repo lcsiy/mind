@@ -123,6 +123,7 @@ class OpenClawCliClient:
         session: str,
         message: str,
         tools: str = "*",
+        light_context: bool = False,
         model: str | None = None,
         timeout_seconds: int = 600,
         no_deliver: bool = True,
@@ -144,6 +145,8 @@ class OpenClawCliClient:
             "--timeout-seconds", str(timeout_seconds),
             "--json",
         ])
+        if light_context:
+            cmd.append("--light-context")
         if no_deliver:
             cmd.append("--no-deliver")
         if delete_after_run:

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from mind.application.approval_service import ApprovalService
 from mind.application.dispatch_service import DispatchService
+from mind.application.exploration_service import ExplorationService
 from mind.application.ideation_service import IdeationService
 from mind.application.maintenance_service import MaintenanceService
 from mind.application.perception_service import PerceptionService
@@ -28,6 +29,7 @@ from mind.domain.policies.rhythm import RhythmConfig, RhythmPolicy
 from mind.domain.policies.scoring import DefaultScoringStrategy
 from mind.domain.ports import AgentRuntime, ConversationSource, Notifier
 from mind.infrastructure.adapters.registry import AdapterRegistry, default_adapter_registry
+from mind.infrastructure.senses.video_explorer import BilibiliExplorer
 from mind.infrastructure.clock import SystemClock
 from mind.infrastructure.config import MindConfig, load_config
 from mind.infrastructure.observability.jsonl_logger import JsonlAuditLogger
@@ -252,6 +254,14 @@ def build_container(
         max_external_per_pulse=cfg.perception.max_external_per_pulse,
         tz_offset_hours=tz_h,
     )
+    bounded = cfg.runtime.adapter == "openclaw" and cfg.runtime.options.get("bounded_turns") is True
+    if bounded and (
+        cfg.notifier.adapter != "openclaw"
+        or not cfg.mind.owner_id
+        or cfg.notifier.options.get("target", cfg.mind.owner_id) != cfg.mind.owner_id
+        or cfg.notifier.options.get("channel", cfg.mind.channel) != cfg.mind.channel
+    ):
+        raise ValueError("bounded_turns requires matching owner and OpenClaw notifier")
     bili = registry.get("bilibili")
     share_interests = isinstance(bili, BilibiliSense) and bili.enabled and bili.use_mind_interests
     ideation = IdeationService(
@@ -268,6 +278,7 @@ def build_container(
         events=events,
         prompt_path=cfg.prompts_dir / "think.md",
         inbox_dir=cfg.inbox_dir,
+        bounded=bounded,
         interests_path=cfg.data_dir / "public-interests.json" if share_interests else None,
         ttl_hours=cfg.filters.ttl_hours,
         identity=identity,
@@ -292,6 +303,7 @@ def build_container(
         bank_path=cfg.mind.bank_path,
         tz_offset_hours=tz_h,
         record_execution_fn=store.record_execution,
+        direct_notifier=notifier if bounded else None,
     )
     approval = ApprovalService(
         clock=clock,
@@ -328,7 +340,8 @@ def build_container(
         states=store,
         runtime=runtime,
         events=events,
-        prompt_path=cfg.prompts_dir / "report.md",
+        prompt_path=cfg.prompts_dir / ("report-draft.md" if bounded else "report.md"),
+        draft_notifier=notifier if bounded else None,
         reports_dir=cfg.reports_dir,
         bank_path=cfg.mind.bank_path,
         mind_bin=mind_bin,
@@ -337,7 +350,19 @@ def build_container(
         recent_dedupe_days=cfg.dispatch.recent_dedupe_days,
         tz_offset_hours=tz_h,
     )
+    exploration = None
+    if share_interests and bounded and cfg.senses_raw["bilibili"].get("auto_browse") is True:
+        from mind.infrastructure.adapters.openclaw.runtime import OpenClawAgentRuntime
+
+        if not isinstance(runtime, OpenClawAgentRuntime) or not isinstance(bili, BilibiliSense):
+            raise ValueError("auto_browse requires an isolated review runtime")
+        exploration = ExplorationService(
+            store, runtime, BilibiliExplorer(bili.call_script.with_name("mind_browse.py")),
+            conversation, cfg.results_dir / "reviews", rhythm_policy.window,
+            cfg.rhythm.owner_cooldown_min,
+        )
     coordinator = TickCoordinator(
+        exploration=exploration,
         clock=clock,
         states=store,
         ideation=ideation,

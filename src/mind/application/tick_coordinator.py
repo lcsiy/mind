@@ -10,6 +10,7 @@ from typing import Any
 
 from mind.application.approval_service import ApprovalService
 from mind.application.dispatch_service import DispatchService
+from mind.application.exploration_service import ExplorationService
 from mind.application.ideation_service import IdeationService
 from mind.application.maintenance_service import MaintenanceService
 from mind.application.report_service import ReportService
@@ -58,6 +59,7 @@ class TickCoordinator:
         report: ReportService,
         lock_path: Path,
         pulse_window: TimeWindow,
+        exploration: ExplorationService | None = None,
         compact_time: str = "03:05",
         cleanup_time: str = "03:10",
         ledger_time: str = "21:30",
@@ -73,6 +75,7 @@ class TickCoordinator:
         self.maintenance = maintenance
         self.report = report
         self.lock_path = Path(lock_path)
+        self.exploration = exploration
         self.pulse_window = pulse_window
         self.compact_time = compact_time
         self.cleanup_time = cleanup_time
@@ -98,6 +101,10 @@ class TickCoordinator:
             except Exception as exc:
                 out[key] = {"ok": False, "error": str(exc)}
                 return False, None
+
+        ok, result = run_guarded("draft", lambda: self.report.collect_draft(now))
+        if ok and result:
+            out["draft"] = result
 
         maint_end = self.pulse_window.start
         if (
@@ -151,7 +158,7 @@ class TickCoordinator:
             ok, res = run_guarded("report", lambda: self.report.dispatch_report(now_ms=now))
             if ok and res is not None:
                 out["report"] = res
-                if res.get("fire") or res.get("reason") == "paused":
+                if res.get("fire") or res.get("reason") in ("paused", "already_dispatched"):
                     sched["last_report_day"] = today
                     dirty = True
 
@@ -168,8 +175,17 @@ class TickCoordinator:
             pulse = self.ideation.maybe_pulse(now_ms=now)
             dispatch = self.dispatch.maybe_dispatch(now_ms=now)
             ask = self.approval.maybe_ask(now_ms=now)
+            review = None
+            if self.exploration is not None:
+                busy = any(x.get("fire") for x in (pulse, dispatch, ask)) or "report" in schedules
+                try:
+                    review = self.exploration.tick(now, busy=busy)
+                except Exception:
+                    # The optional plugin must never discard completed tick results.
+                    review = "failed"
             return {
                 "ok": True,
+                "exploration": review,
                 "ts": now,
                 "schedules": schedules,
                 "reap": reap,

@@ -122,7 +122,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "ledger":
             out = c.report.generate_ledger(now_ms=now)
         elif args.cmd == "report":
-            out = c.report.dispatch_report(now_ms=now, force=args.force, dry_run=args.dry_run)
+            with file_lock(c.config.lock_path):
+                out = c.report.dispatch_report(now_ms=now, force=args.force, dry_run=args.dry_run)
         elif args.cmd == "compact":
             with file_lock(c.config.lock_path):
                 out = c.maintenance.compact(now_ms=now)
@@ -159,6 +160,9 @@ def main(argv: list[str] | None = None) -> int:
                 "counts": counts,
                 "intake": daily_intake(c.store.get_json("processed_inbox"), today),
                 "funnel": c.dispatch.dispatch_policy.snapshot(active, dsp, now),
+                "last_prompt_chars": c.store.get_json("pulse_context", {}).get("last", {}).get("chars"),
+                "report_draft": c.store.get_json("report_draft", {}).get("status"),
+                "video_review": c.store.get_json("video_review", {}).get("status"),
                 "similarity": (
                     c.store.get_json("embedding_health", {"status": "unknown"})
                     if c.config.similarity.use_embeddings else {"status": "disabled"}

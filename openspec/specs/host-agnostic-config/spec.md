@@ -57,19 +57,27 @@ Optional external senses such as `bilibili` MUST be registered only when explici
 - **THEN** header labels and archive filenames reflect configured `owner_name`, `bank_title`, and `archive_prefix`
 
 ### Requirement: 可选的 Mind 自主兴趣
-系统 SHALL 在显式启用时复用思考回合的 public_interests，导出短期公开检索主题，MUST NOT 从对话、念头或默认词表直接构造搜索词。
+系统 SHALL 复用思考中的公开短主题，MUST NOT 用默认词表、聊天原句、平台标题或未确认历史词直接生成检索。关闭时不导出。
 
-#### Scenario: 有兴趣没有行动
-- **WHEN** 收件箱只提供合规主题与空念头列表
-- **THEN** 入库提交后只投影短主题及有效时间，不产生任务，不增加模型调用
+#### Scenario: 独立来源
+- **WHEN** 同一公开主题在 72 小时内两个相隔至少一小时的独立思考中出现
+- **THEN** 只投影确认主题及必要元数据，重放、历史格式和外部材料回合不增强或续期
 
-#### Scenario: 重复和过期
-- **WHEN** 重放同一收件箱或超过 72 小时
-- **THEN** 重放不续期，过期词不能用于后续搜索
+#### Scenario: 主动探索
+- **WHEN** 确认的兴趣仍有主动意愿、在时窗且未暂停
+- **THEN** 每日最多主动刷站一轮，无证据不调用模型，结果只可通过插件投递，不占 L1 配额
 
 #### Scenario: 后台感知
-- **WHEN** 配置使用插件共享发现
-- **THEN** 只请求 sense 模式的短候选，线索不重复进入上下文，引用其 ID 的想法只记录观察
+- **WHEN** 旧外部线索仍在库或新视频被引用
+- **THEN** 不将外部视频循环注入上下文，引用轻量线索的想法只能观察或丢弃
+
+#### Scenario: 有兴趣没有行动
+- **WHEN** 空念头回合提供自主兴趣
+- **THEN** 只更新证据，不生成任务，不为兴趣提取增加模型回合
+
+#### Scenario: 重复和过期
+- **WHEN** 旧文件重放或证据满 72 小时
+- **THEN** 重放不续期，失效证据不再支持检索
 
 #### Scenario: 关闭集成
 - **WHEN** 未启用共享兴趣

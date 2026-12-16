@@ -133,6 +133,7 @@ max_chars = 1500
 # max_items = 2
 # call_script = "/path/to/bili-scroll/call.py"
 # use_mind_interests = true  # 需配合支持 sense 模式的 bili-scroll，导出短期公开主题
+# auto_browse = false  # 需 OpenClaw bounded_turns、插件 mind_browse.py 和站内私信配置
 
 # 可选外感官示例 2：零代码接入任意命令感官
 # [[senses.commands]]
