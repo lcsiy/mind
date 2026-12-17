@@ -278,7 +278,7 @@ class TestAdapters(unittest.TestCase):
         self.assertEqual(rt.preferred_model(), "acp-antigravity/gemini-4-hydrogen")
         self.assertTrue(rt.dispatch_think("r1", "prompt", "acp-antigravity/gemini-4-hydrogen"))
         self.assertEqual(cli.cron_add.call_args.kwargs["session"], "session:agent:main:mind-think")
-        self.assertEqual(cli.cron_add.call_args.kwargs["tools"], "*")
+        self.assertNotIn("tools", cli.cron_add.call_args.kwargs)
 
         cleaned = rt.maintenance_cleanup(stale_age_ms=3600_000, now_ms=10_000_000)
         self.assertEqual(len(cleaned["removed"]), 1)

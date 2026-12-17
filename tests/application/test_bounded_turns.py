@@ -69,10 +69,10 @@ class TestBoundedTurns(unittest.TestCase):
             rt.dispatch_review("2", "evidence", "primary")
             for call in run.call_args_list:
                 args = call.args
+                self.assertNotIn("--tools", args)
                 self.assertIn("--light-context", args)
                 self.assertIn("--no-deliver", args)
                 for flag, val in (
-                    ("--tools", "write"),
                     ("--session", "isolated"),
                     ("--model", "primary"),
                 ):

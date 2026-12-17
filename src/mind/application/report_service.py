@@ -5,6 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 from typing import Any
 
+from mind.application.turn_monitor import turn_summary
 from mind.application.written_result import read_result
 from mind.application.ideation_service import daily_intake
 from mind.domain.events import EventBus, LedgerGenerated, ReportDispatched
@@ -81,6 +82,7 @@ class ReportService:
             p for p in self.percepts.list_recent(now, limit=6) if p.kind.value == "external"
         ]
 
+        turns = turn_summary(self.states, today)["today"].get("think", {})
         pulse_cap = "∞" if self.max_pulses_per_day <= 0 else str(self.max_pulses_per_day)
         level_summary = " / ".join(
             f"{lvl.value} {sum(1 for t in new_today if t.level == lvl and not t.is_observation)}"
@@ -90,7 +92,9 @@ class ReportService:
         lines = [
             f"# 账本 {today}",
             "",
-            f"- 脉冲：{rhythm.fire_count} 次（上限 {pulse_cap}）",
+            f"- 思考已提交 {rhythm.fire_count} 次（上限 {pulse_cap}）",
+            (f"- 今日回合终态：成功 {turns.get('succeeded', 0)}，失败 {turns.get('failed', 0)}，"
+             f"超时 {turns.get('timeout', 0)}") if turns else "- 今日暂无思考回执统计",
             f"- 入库原始念头 {intake['total']} 条，合并 {intake['duplicate']} 条，过滤丢弃 {intake['dropped']} 条",
             f"- L1 随机遗忘 {intake['forgotten']} 条，独立复现唤起 {intake['awakened']} 条，当前休眠 {funnel['dormant']} 条",
             f"- 新增记录 {len(new_today)} 条（观察 {sum(t.is_observation for t in new_today)} / {level_summary}）",

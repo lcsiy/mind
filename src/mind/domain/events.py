@@ -177,3 +177,12 @@ class EventBus:
                 handler(event)
             except Exception:
                 pass
+
+
+@dataclass(frozen=True)
+class TurnRecorded(DomainEvent):
+    kind: str
+    run_id: str
+    job_id: str
+    status: str
+    reason: str

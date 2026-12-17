@@ -8,6 +8,7 @@ from pathlib import Path
 
 from mind.application.ideation_service import daily_intake
 from mind.application.tick_coordinator import file_lock
+from mind.application.turn_monitor import turn_summary
 from mind.bootstrap import build_container
 from mind.domain.models import ThoughtStatus
 from mind.domain.policies.time_window import day_key
@@ -160,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
                 "counts": counts,
                 "intake": daily_intake(c.store.get_json("processed_inbox"), today),
                 "funnel": c.dispatch.dispatch_policy.snapshot(active, dsp, now),
+                "turns": turn_summary(c.store,today),
                 "last_prompt_chars": c.store.get_json("pulse_context", {}).get("last", {}).get("chars"),
                 "report_draft": c.store.get_json("report_draft", {}).get("status"),
                 "video_review": c.store.get_json("video_review", {}).get("status"),

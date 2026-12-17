@@ -15,6 +15,7 @@ from mind.application.perception_service import PerceptionService
 from mind.application.report_service import ReportService
 from mind.application.sense_registry import SenseRegistry
 from mind.application.tick_coordinator import TickCoordinator
+from mind.application.turn_monitor import TurnMonitor
 from mind.domain.events import DomainEvent, EmbeddingHealth, EventBus
 from mind.domain.models import PromptIdentity
 from mind.domain.policies.dispatch import DispatchConfig, DispatchPolicy
@@ -361,7 +362,19 @@ def build_container(
             conversation, cfg.results_dir / "reviews", rhythm_policy.window,
             cfg.rhythm.owner_cooldown_min,
         )
+    monitor = None
+    if cfg.runtime.adapter == "openclaw":
+        from mind.infrastructure.adapters.openclaw.runtime import OpenClawAgentRuntime
+
+        if isinstance(runtime, OpenClawAgentRuntime):
+            alerts = cfg.runtime.options.get("failure_alerts") is True
+            monitor = TurnMonitor(
+                store, events, clock, runtime.receipts, cfg.inbox_dir,
+                notifier if alerts else None, tz_h,
+            )
+            runtime.on_submit = monitor.submitted
     coordinator = TickCoordinator(
+        monitor=monitor,
         exploration=exploration,
         clock=clock,
         states=store,

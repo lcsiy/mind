@@ -1,4 +1,4 @@
-"""Read a short response from an isolated, write-only agent turn."""
+"""Read a short response from an isolated agent turn."""
 
 import json
 from pathlib import Path

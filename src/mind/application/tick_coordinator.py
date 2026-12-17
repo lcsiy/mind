@@ -14,6 +14,7 @@ from mind.application.exploration_service import ExplorationService
 from mind.application.ideation_service import IdeationService
 from mind.application.maintenance_service import MaintenanceService
 from mind.application.report_service import ReportService
+from mind.application.turn_monitor import TurnMonitor
 from mind.domain.policies.time_window import TimeWindow, day_key, time_reached
 from mind.domain.ports import Clock, StateRepository
 
@@ -60,6 +61,7 @@ class TickCoordinator:
         lock_path: Path,
         pulse_window: TimeWindow,
         exploration: ExplorationService | None = None,
+        monitor: TurnMonitor | None = None,
         compact_time: str = "03:05",
         cleanup_time: str = "03:10",
         ledger_time: str = "21:30",
@@ -75,6 +77,7 @@ class TickCoordinator:
         self.maintenance = maintenance
         self.report = report
         self.lock_path = Path(lock_path)
+        self.monitor = monitor
         self.exploration = exploration
         self.pulse_window = pulse_window
         self.compact_time = compact_time
@@ -169,6 +172,8 @@ class TickCoordinator:
     def tick(self, *, now_ms: int | None = None) -> dict[str, Any]:
         now = now_ms if now_ms is not None else self.clock.now_ms()
         with self._lock():
+            if self.monitor:
+                self.monitor.reconcile(now)
             schedules = self._run_daily_schedules(now)
             reap = self.dispatch.reap_results(now_ms=now)
             ingest = self.ideation.ingest_inbox(now_ms=now)
@@ -183,6 +188,8 @@ class TickCoordinator:
                 except Exception:
                     # The optional plugin must never discard completed tick results.
                     review = "failed"
+            if self.monitor:
+                self.monitor.reconcile(now, poll=False)
             return {
                 "ok": True,
                 "exploration": review,

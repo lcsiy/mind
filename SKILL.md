@@ -21,6 +21,7 @@ description: >-
 | 用户在问什么 | 怎么查 |
 |---|---|
 | 现在什么状态，还能做几件事 | `status` 看 `control`、`rhythm` 和 `funnel.l1_used / l1_limit / l1_remaining`。剩余额度为 null 表示不限。额度统计的是 L1 派发次数，包含重试。 |
+| 为什么安静，有没有漏跑 | 看 `status` 的 `turns.today`、`pending`、`latest`、`consecutive_failures` 和 `alerts`。思考提交次数不能证明成功。回执失败看 `turn_recorded`，`tool_policy` 代表宿主权限预检失败。正常空念头也会完成入库。 |
 | 今天想了什么，哪些又想起来了 | `status` 的 `intake` 是当日累计。用 `total`、`duplicate`、`forgotten`、`awakened` 区分输入、合并、休眠和唤起。唤起包含在合并内。内容按需读实例的只读账本。 |
 | 现在还挂着哪些念头 | `funnel.observing` 是纯观察，`dormant` 是休眠，`held` 是暂存，`qualified` 是通过价值筛选的 L1。`active` 还包含未归档终态，不能当成待执行数。 |
 | 为什么没做，什么时候会做 | 对照 `funnel.candidates` 中指定 ID 的价值和原因，再用 `dispatch --dry-run` 看本轮能否派发。区分价值不足、负反馈、已过期、执行窗口、间隔和预算。全局预演结果不能直接归因于某一条，也不保证未来一定执行。 |

@@ -122,7 +122,7 @@ class OpenClawCliClient:
         at: str,
         session: str,
         message: str,
-        tools: str = "*",
+        tools: str | None = None,
         light_context: bool = False,
         model: str | None = None,
         timeout_seconds: int = 600,
@@ -140,11 +140,12 @@ class OpenClawCliClient:
             cmd.extend(["--model", model])
         cmd.extend([
             "--message", message,
-            "--tools", tools,
             "--wake", wake,
             "--timeout-seconds", str(timeout_seconds),
             "--json",
         ])
+        if tools is not None:
+            cmd.extend(["--tools", tools])
         if light_context:
             cmd.append("--light-context")
         if no_deliver:
